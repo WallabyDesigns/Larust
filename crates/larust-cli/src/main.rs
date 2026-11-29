@@ -27,6 +27,7 @@ mod restart;
 mod run;
 mod scaffold;
 mod service;
+mod target_share;
 mod terminal_title;
 mod upgrade;
 mod version_check;
@@ -321,6 +322,23 @@ enum Command {
         /// deploy --clean` already uses.
         #[arg(long)]
         release_only: bool,
+    },
+    /// Build into a shared Cargo target directory other Larust projects
+    /// can also use
+    ///
+    /// Writes `[build] target-dir` into this project's own `.cargo/
+    /// config.toml`, pointed at a per-user, machine-wide directory. Cargo's
+    /// own build-fingerprint cache then reuses compiled dependency
+    /// artifacts across any other project (Larust or not) that builds
+    /// into the same shared directory with a matching dependency version/
+    /// feature set, instead of each project compiling and storing its own
+    /// separate copy. Run the same command in every project that should
+    /// share the cache - opt-in per project, not a machine-wide default.
+    #[command(name = "target:share")]
+    TargetShare {
+        /// Revert to this project's own private target/ directory.
+        #[arg(long)]
+        undo: bool,
     },
     /// Prebuild this app for production without publishing a release
     ///
@@ -662,6 +680,10 @@ fn main() -> anyhow::Result<()> {
 
         Command::Dev { port, debug } => dev::run(port, debug)?,
         Command::Build { fresh, frozen } => build::run(fresh, frozen)?,
+        Command::TargetShare { undo } => {
+            let app_root = std::env::current_dir().context("reading current directory")?;
+            target_share::run(&app_root, undo)?
+        }
         Command::Clean { yes, release_only } => {
             let app_root = std::env::current_dir().context("reading current directory")?;
             build_cache::run(&app_root, yes, release_only)?

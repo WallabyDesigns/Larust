@@ -49,6 +49,10 @@ proctitle = "0.1"
 # (`json`/`rustls-tls`, already used elsewhere) rather than pulling in a
 # full async runtime just for one short, optional request.
 reqwest = { workspace = true, features = ["blocking"] }
+# `target_share.rs` - reads/writes a project's own `.cargo/config.toml`
+# as structured data (preserving any unrelated keys already in it)
+# rather than naive string concatenation.
+toml = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # `deploy.rs`'s `start_detached` (`xr deploy --run`'s cold-start path)

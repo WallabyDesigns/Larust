@@ -232,6 +232,24 @@ for full debugger support. Thin LTO trades longer release builds for
 cross-crate optimization; stripping symbols reduces production debugging
 information. Panic unwinding stays enabled for HTTP panic handling.
 
+### Sharing a build cache across projects
+
+If you work on more than one Larust app on the same machine, each one's
+own `target/` fully duplicates compiled copies of the same framework
+crates and third-party dependencies - `xr target:share` points a
+project's build output at a shared, per-user directory instead, so
+Cargo's own build-fingerprint cache reuses compiled artifacts across
+every project that shares it (confirmed directly: a second project
+sharing an already-built cache finished its own `cargo check` in under
+two seconds, versus tens of seconds for the first project that populated
+it). See [the CLI reference](../cli-reference) for the full command.
+
+{: .warning }
+`xr clean`/`cargo clean` deletes a shared cache's contents for *every*
+project using it, not just the one you ran it from - `xr clean` warns
+explicitly before deleting a shared directory, but worth knowing before
+you opt a project in.
+
 For a small production installation, build on a separate machine or in CI
 for the destination OS/architecture. Ship the executable, `public/`
 (including built frontend assets), runtime configuration, and writable

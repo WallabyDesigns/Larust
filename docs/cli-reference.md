@@ -111,6 +111,31 @@ underlying `cargo clean` automatically right after a successful deploy.
 by the size nudge above or whenever you want it, not tied to a deploy at
 all.
 
+### `xr target:share [--undo]`
+
+Points this project's Cargo build output at a shared, per-user directory
+(`%LOCALAPPDATA%\larust\shared-target` on Windows, `$XDG_STATE_HOME`
+falling back to `~/.local/state/larust/shared-target` elsewhere) instead
+of its own `target/`. Cargo's own build-fingerprint cache (a hash of
+exact dependency version, features, rustc version, and target triple)
+then reuses compiled dependency artifacts across any other project -
+Larust or not - that builds into the same shared directory with a
+matching dependency version/feature set, instead of each project
+compiling and storing its own separate copy. A real, officially-supported
+Cargo use case, not a hack.
+
+Opt-in and per-project: run `xr target:share` in every project that
+should join the shared cache. There's no machine-wide default - running
+it in one project never affects any other project unless you run it
+there too. `--undo` reverts to a private `target/` directory, preserving
+any other settings already in the project's own `.cargo/config.toml`.
+
+{: .warning }
+Once a project shares its cache, `xr clean`/`cargo clean` there affects
+*every* other project using the same shared directory, not just this
+one - `xr clean` detects this and warns explicitly before deleting
+anything.
+
 ### `xr build [--fresh] [--frozen]`
 
 Builds (or rebuilds) an app's frontend assets standalone (`npm run

@@ -42,26 +42,69 @@ struct Cache {
 }
 
 /// `CARGO_TARGET_DIR` when set (Cargo's own override, respected exactly the
-/// way `cargo` itself would), else `<app_root>/target`. Deliberately not a
-/// `cargo metadata` call: that's the fully correct resolution (it also
-/// accounts for a target nested inside a parent workspace - `demo`'s own
-/// case in this repository), but it costs a real subprocess spawn on every
-/// single `xr dev`/`xr optimize` invocation just to find a path that's
-/// almost always exactly this one. A generated Larust app (this feature's
-/// real audience) is never itself a workspace member - only this
-/// framework's own contributor checkout has that shape, and a contributor
-/// already has `cargo clean` directly available from the real workspace
-/// root. Worst case for that narrower audience: the nudge never fires (it
-/// looks for a `target/` that doesn't exist at this path) - never a wrong
-/// one.
+/// way `cargo` itself would), else `<app_root>/.cargo/config.toml`'s own
+/// `[build] target-dir` (the file `xr target:share` writes), else
+/// `<app_root>/target`. Deliberately not a `cargo metadata` call: that's
+/// the fully correct resolution (it also accounts for a target nested
+/// inside a parent workspace - `demo`'s own case in this repository, and
+/// a global `~/.cargo/config.toml` override), but it costs a real
+/// subprocess spawn on every single `xr dev`/`xr optimize` invocation just
+/// to find a path that's almost always one of these two cheaper checks. A
+/// generated Larust app (this feature's real audience) is never itself a
+/// workspace member - only this framework's own contributor checkout has
+/// that shape, and a contributor already has `cargo clean` directly
+/// available from the real workspace root. Worst case for that narrower
+/// audience, or for a global (not project-local) config override: the
+/// nudge never fires (it looks for a `target/` that doesn't exist at this
+/// path) - never a wrong one.
 pub(crate) fn target_dir(app_root: &Path) -> PathBuf {
-    resolve_target_dir(app_root, std::env::var_os("CARGO_TARGET_DIR"))
+    resolve_target_dir(
+        app_root,
+        std::env::var_os("CARGO_TARGET_DIR"),
+        read_target_dir_from_cargo_config(app_root),
+    )
 }
 
-fn resolve_target_dir(app_root: &Path, cargo_target_dir: Option<OsString>) -> PathBuf {
-    cargo_target_dir
+fn resolve_target_dir(
+    app_root: &Path,
+    cargo_target_dir_env: Option<OsString>,
+    config_target_dir: Option<PathBuf>,
+) -> PathBuf {
+    cargo_target_dir_env
         .map(PathBuf::from)
+        .or(config_target_dir)
         .unwrap_or_else(|| app_root.join("target"))
+}
+
+/// Reads `[build] target-dir` from `<app_root>/.cargo/config.toml` - the
+/// one file `target_share::run` itself writes. A relative value there is
+/// resolved against `app_root`, matching Cargo's own documented behavior
+/// for this key. Deliberately doesn't walk further up the directory tree
+/// or check the user's global `~/.cargo/config.toml` the way Cargo's own
+/// config resolution does - this only needs to stay in sync with what
+/// `xr target:share` writes, not reimplement Cargo's full config-merging
+/// algorithm. Returns `None` for any failure (missing file, unparseable
+/// TOML, no `build.target-dir` key) - every caller already falls back to
+/// `<app_root>/target` just as readily as before this existed.
+fn read_target_dir_from_cargo_config(app_root: &Path) -> Option<PathBuf> {
+    let contents = std::fs::read_to_string(app_root.join(".cargo").join("config.toml")).ok()?;
+    let parsed: toml::Value = contents.parse().ok()?;
+    let target_dir = parsed.get("build")?.get("target-dir")?.as_str()?;
+    let path = PathBuf::from(target_dir);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        app_root.join(path)
+    })
+}
+
+/// `true` if `target` isn't inside `app_root` at all - a shared cache
+/// (`xr target:share`) or a manually-set `CARGO_TARGET_DIR` pointed
+/// somewhere else entirely, as opposed to the ordinary `<app_root>/
+/// target`. Callers use this to warn before an operation (`cargo clean`)
+/// that would affect more than just the current project.
+fn is_outside_app_root(target: &Path, app_root: &Path) -> bool {
+    !target.starts_with(app_root)
 }
 
 /// Lives inside `target/` itself, deliberately: every generated Larust
@@ -107,7 +150,7 @@ pub fn maybe_notify(app_root: &Path) {
 
     let mut needs_refresh = true;
     if let Some(cache) = read_cache(&cache_file) {
-        notify_if_large(&target, cache.size_bytes);
+        notify_if_large(&target, app_root, cache.size_bytes);
         needs_refresh = is_stale(&cache);
     }
 
@@ -128,15 +171,28 @@ fn is_stale(cache: &Cache) -> bool {
         .unwrap_or(true)
 }
 
-fn notify_if_large(target: &Path, size_bytes: u64) {
+fn notify_if_large(target: &Path, app_root: &Path, size_bytes: u64) {
     if size_bytes < nudge_threshold_bytes() {
         return;
     }
     let gib = size_bytes as f64 / BYTES_PER_GIB as f64;
+    // Mutually exclusive: a cache is either already shared (and the size
+    // reflects every project using it, worth knowing before reaching for
+    // `xr clean`) or not yet shared (in which case this is the one, size-
+    // gated moment an existing project surfaces the option at all - the
+    // same passive, print-only nudge style `version_check.rs` already uses
+    // for a new `xr` release, never an interactive question).
+    let extra_note = if is_outside_app_root(target, app_root) {
+        " This is a shared cache (`xr target:share`), so the size reflects every project using \
+         it, not just this one."
+    } else {
+        " If you have other Larust projects on this machine, `xr target:share` points this \
+         one's build output at a cache they can all reuse instead of each duplicating it."
+    };
     eprintln!(
-        "\nxr: your build cache at {} is {gib:.1} GiB. Run `xr clean` to reclaim the space - \
-         it's fully regenerated by your next build. (Set XR_SKIP_CACHE_CHECK=1 to stop this \
-         check, or XR_CACHE_NUDGE_THRESHOLD_GB to change when it fires.)\n",
+        "\nxr: your build cache at {} is {gib:.1} GiB.{extra_note} Run `xr clean` to reclaim \
+         the space - it's fully regenerated by your next build. (Set XR_SKIP_CACHE_CHECK=1 to \
+         stop this check, or XR_CACHE_NUDGE_THRESHOLD_GB to change when it fires.)\n",
         target.display()
     );
 }
@@ -225,11 +281,21 @@ pub fn run(app_root: &Path, skip_confirm: bool, release_only: bool) -> Result<()
         } else {
             "debug and release"
         };
-        let confirmed = dialoguer::Confirm::with_theme(&dialoguer::theme::ColorfulTheme::default())
-            .with_prompt(format!(
+        let prompt = if is_outside_app_root(&target, app_root) {
+            format!(
+                "{} is shared outside this project (`xr target:share`, or a manually-set \
+                 CARGO_TARGET_DIR) - cleaning it affects every other project using the same \
+                 cache, not just this one. Delete it anyway?",
+                target.display()
+            )
+        } else {
+            format!(
                 "Delete {} ({scope} build cache)? It's fully regenerated by your next build.",
                 target.display()
-            ))
+            )
+        };
+        let confirmed = dialoguer::Confirm::with_theme(&dialoguer::theme::ColorfulTheme::default())
+            .with_prompt(prompt)
             .default(false)
             .interact()
             .unwrap_or(false);
@@ -266,15 +332,97 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_target_dir_prefers_cargo_target_dir_when_set() {
-        let dir = resolve_target_dir(Path::new("/app"), Some(OsString::from("/custom/target")));
+    fn resolve_target_dir_prefers_cargo_target_dir_env_var_when_set() {
+        let dir = resolve_target_dir(
+            Path::new("/app"),
+            Some(OsString::from("/custom/target")),
+            Some(PathBuf::from("/shared/target")),
+        );
         assert_eq!(dir, PathBuf::from("/custom/target"));
     }
 
     #[test]
-    fn resolve_target_dir_falls_back_to_app_root_target() {
-        let dir = resolve_target_dir(Path::new("/app"), None);
+    fn resolve_target_dir_falls_back_to_the_config_file_when_no_env_var() {
+        let dir = resolve_target_dir(
+            Path::new("/app"),
+            None,
+            Some(PathBuf::from("/shared/target")),
+        );
+        assert_eq!(dir, PathBuf::from("/shared/target"));
+    }
+
+    #[test]
+    fn resolve_target_dir_falls_back_to_app_root_target_when_neither_is_set() {
+        let dir = resolve_target_dir(Path::new("/app"), None, None);
         assert_eq!(dir, PathBuf::from("/app/target"));
+    }
+
+    #[test]
+    fn read_target_dir_from_cargo_config_resolves_a_relative_path_against_app_root() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+        std::fs::write(
+            dir.path().join(".cargo").join("config.toml"),
+            "[build]\ntarget-dir = \"../shared-target\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_target_dir_from_cargo_config(dir.path()),
+            Some(dir.path().join("../shared-target"))
+        );
+    }
+
+    #[test]
+    fn read_target_dir_from_cargo_config_returns_an_absolute_path_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+        let absolute = dir.path().join("elsewhere").join("shared-target");
+        std::fs::write(
+            dir.path().join(".cargo").join("config.toml"),
+            format!(
+                "[build]\ntarget-dir = {:?}\n",
+                absolute.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_target_dir_from_cargo_config(dir.path()),
+            Some(absolute)
+        );
+    }
+
+    #[test]
+    fn read_target_dir_from_cargo_config_returns_none_when_the_file_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_target_dir_from_cargo_config(dir.path()), None);
+    }
+
+    #[test]
+    fn read_target_dir_from_cargo_config_returns_none_when_there_is_no_build_table() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+        std::fs::write(
+            dir.path().join(".cargo").join("config.toml"),
+            "[alias]\nb = \"build\"\n",
+        )
+        .unwrap();
+        assert_eq!(read_target_dir_from_cargo_config(dir.path()), None);
+    }
+
+    #[test]
+    fn is_outside_app_root_is_false_for_the_ordinary_nested_target_dir() {
+        assert!(!is_outside_app_root(
+            Path::new("/app/target"),
+            Path::new("/app")
+        ));
+    }
+
+    #[test]
+    fn is_outside_app_root_is_true_for_a_shared_or_overridden_target_dir() {
+        assert!(is_outside_app_root(
+            Path::new("/shared/target"),
+            Path::new("/app")
+        ));
     }
 
     #[test]
