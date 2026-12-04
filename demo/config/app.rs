@@ -67,6 +67,11 @@ pub fn config() -> Value {
         "database"
     ));
 
+    config["session_driver"] = json!(larust_support::config_env::env_or(
+        "SESSION_DRIVER",
+        "database"
+    ));
+
     config["queue_driver"] = json!(larust_support::config_env::env_or(
         "QUEUE_DRIVER",
         "database"

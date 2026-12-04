@@ -465,6 +465,39 @@ where
             .map_err(|e| AppError::Internal(Box::new(e)))
     }
 
+    // EXPERIMENTAL (benchmark prototype, not yet reviewed or decided on):
+    // identical to `get()` except it executes against
+    // `pool::sqlite_fast_pool()`'s concretely-typed `SqlitePool` directly
+    // when one exists, skipping `sqlx::Any`'s dynamic dispatch - measured
+    // at ~8% faster in isolation (see the `any-vs-concrete` scratchpad
+    // microbenchmark). Scoped deliberately narrow: `bind_all`/
+    // `bind_condition`/`bind_value` below are hardcoded to `sqlx::Any`
+    // throughout this file, so a query with any WHERE clause falls back
+    // to the normal `get()` path rather than duplicating all of that
+    // binding machinery for `Sqlite` too - only the zero-bind-value case
+    // (what `Post::all()` and this benchmark actually exercise) runs the
+    // fast path. A permanent version would need Sqlite-typed binding
+    // helpers to cover the general case.
+    #[cfg(feature = "sqlite")]
+    pub async fn get_sqlite_fast(self) -> Result<Vec<T>, AppError>
+    where
+        T: for<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow>,
+    {
+        let Some(fast_pool) = crate::pool::sqlite_fast_pool() else {
+            return self.get().await;
+        };
+        let combined = self.soft_delete_combined_wheres();
+        let wheres = combined.as_deref().unwrap_or(&self.wheres);
+        if !wheres.is_empty() {
+            return self.get().await;
+        }
+        let sql = self.build_sql(backend(), None);
+        sqlx::query_as::<_, T>(&sql)
+            .fetch_all(fast_pool)
+            .await
+            .map_err(|e| AppError::Internal(Box::new(e)))
+    }
+
     pub async fn first(self) -> Result<Option<T>, AppError> {
         self.first_on(read_pool()?).await
     }

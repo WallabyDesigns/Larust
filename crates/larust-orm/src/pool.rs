@@ -5,6 +5,26 @@ use std::future::Future;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
+/// EXPERIMENTAL (benchmark prototype, not yet reviewed or decided on as a
+/// permanent default) - a concretely-typed `SqlitePool`, built alongside
+/// the normal `Any`-based read pool above when this build only compiles in
+/// the `sqlite` backend. [`QueryBuilder::get`]'s fast-path variant (see
+/// `query_builder.rs`) uses this directly, skipping `sqlx::Any`'s dynamic
+/// dispatch entirely - measured at ~8% faster for the same query in
+/// isolation (see the `any-vs-concrete` scratchpad microbenchmark this was
+/// built to test against). Gated on `feature = "sqlite"` alone, not on
+/// `mysql`/`postgres` being absent: duplicating a second pool against the
+/// same file is a one-time startup cost, acceptable for this prototype,
+/// not something a MySQL/Postgres-only build pays for at all since the
+/// `sqlx::sqlite` module (and this pool) don't exist in that build.
+#[cfg(feature = "sqlite")]
+static SQLITE_FAST_POOL: OnceLock<sqlx::SqlitePool> = OnceLock::new();
+
+#[cfg(feature = "sqlite")]
+pub(crate) fn sqlite_fast_pool() -> Option<&'static sqlx::SqlitePool> {
+    SQLITE_FAST_POOL.get()
+}
+
 static POOL: OnceLock<AnyPool> = OnceLock::new();
 /// SQLite only - see [`read_pool`]'s own doc comment. `None` for every
 /// other backend, and for SQLite before [`connect`] has run.
@@ -241,6 +261,25 @@ pub async fn connect(database_url: &str) -> Result<(), AppError> {
         let read_only_url = append_sqlite_url_param(database_url, "mode=ro");
         let read_only_options = AnyConnectOptions::from_str(&read_only_url)
             .map_err(|e| AppError::Config(Box::new(e)))?;
+        #[cfg(feature = "sqlite")]
+        {
+            use sqlx::Executor;
+            let sqlite_options = sqlx::sqlite::SqliteConnectOptions::from_str(&read_only_url)
+                .map_err(|e| AppError::Config(Box::new(e)))?;
+            let fast_pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .min_connections(1)
+                .max_connections(SQLITE_READ_MAX_CONNECTIONS)
+                .after_connect(|conn, _meta| {
+                    Box::pin(async move {
+                        conn.execute("PRAGMA busy_timeout = 5000;").await?;
+                        Ok(())
+                    })
+                })
+                .connect_with(sqlite_options)
+                .await
+                .map_err(|e| AppError::Internal(Box::new(e)))?;
+            SQLITE_FAST_POOL.set(fast_pool).ok();
+        }
         Some(
             AnyPoolOptions::new()
                 .min_connections(1)
