@@ -54,7 +54,7 @@ use larust_support::sanctum::ApiAuth;
 use larust_support::serde_json::json;
 
 use crate::controllers::ApiTokenController;
-use crate::models::User;
+use crate::models::{Post, User};
 
 pub fn routes() -> Router {
     Route::get(
@@ -67,6 +67,7 @@ pub fn routes() -> Router {
             }))
         },
     )
+    .get("/posts", list_posts)
     .post("/tokens", ApiTokenController::store)
     .get("/me", |ApiAuth(user): ApiAuth<User>| async move {
         Json(json!({
@@ -79,4 +80,31 @@ pub fn routes() -> Router {
     .middleware(larust_http::axum::middleware::from_fn(
         larust_http::locale::negotiate_from_header,
     ))
+}
+
+/// `Post` itself has no `Serialize` impl, so a lean JSON listing needs its
+/// own matching shape here - kept local to this benchmark-only route
+/// rather than adding `Serialize` to the real `Post` model for it.
+#[derive(serde::Serialize)]
+struct PostJson {
+    id: i64,
+    user_id: i64,
+    title: String,
+    content: String,
+}
+
+impl From<Post> for PostJson {
+    fn from(post: Post) -> Self {
+        Self {
+            id: post.id,
+            user_id: post.user_id,
+            title: post.title,
+            content: post.content,
+        }
+    }
+}
+
+async fn list_posts() -> Result<Json<Vec<PostJson>>, larust_support::AppError> {
+    let posts = Post::query().get().await?;
+    Ok(Json(posts.into_iter().map(PostJson::from).collect()))
 }

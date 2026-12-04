@@ -89,7 +89,8 @@ pub fn run(laravel_path: &str, out: &str, workspace: Option<&Path>) -> Result<()
     convert_static_assets(&laravel_root, &out_root, &mut report)?;
     convert_migrations(&laravel_root, &out_root, target_driver, &mut report)?;
     convert_models(&laravel_root, &out_root, &mut report)?;
-    let resolved_config_keys = convert_config(&laravel_root, &out_root, &mut report)?;
+    let resolved_config_keys =
+        convert_config(&laravel_root, &out_root, target_driver, &mut report)?;
     convert_env(&laravel_root, &out_root, &mut report)?;
     convert_requests(&laravel_root, &out_root, &mut report)?;
     convert_blade(&laravel_root, &out_root, &resolved_config_keys, &mut report)?;
@@ -640,6 +641,7 @@ fn read_converted_schema(
 fn convert_config(
     laravel_root: &Path,
     out_root: &Path,
+    target_driver: migrations::TargetDriver,
     report: &mut ConversionReport,
 ) -> Result<HashSet<String>> {
     let dir = laravel_root.join("config");
@@ -731,6 +733,18 @@ fn convert_config(
             resolved_config_keys.extend(body.resolved_keys);
             generated_modules.push(stem);
         }
+    }
+
+    // SQLite only, and only when the source Laravel app's own
+    // `config/session.php` didn't already map a `session_driver` value
+    // above - see `scaffold.rs`'s `config_app_rs` for why the generic
+    // `"database"` default is a real throughput risk specifically on
+    // SQLite (every `@wire(...)` page load writes to the same
+    // single-writer-connection pool the app's own data lives in).
+    if target_driver == migrations::TargetDriver::Sqlite {
+        app_defaults
+            .entry("session_driver")
+            .or_insert_with(|| "\"file\"".to_string());
     }
 
     let config_dir = out_root.join("config");
@@ -2084,6 +2098,58 @@ fn crate_ident_of(out_root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mirrors `scaffold.rs`'s own `config_app_rs_defaults_sqlite_apps_to_
+    /// file_sessions` for the `xr convert` path: no `config/session.php`
+    /// mapping exists yet (confirmed via `larust_convert::config::
+    /// MAPPINGS`), so every converted sqlite app would otherwise silently
+    /// inherit the generic "database" default - the same per-page-view
+    /// write cost `scaffold.rs`'s own doc comment explains. Calls
+    /// `convert_config` directly rather than the full fixture pipeline
+    /// below: cheap (no `cargo build`), and this only needs to prove one
+    /// field's default, not the whole generated project.
+    #[test]
+    fn convert_config_defaults_sqlite_apps_to_file_sessions() {
+        let laravel_root = tempfile::tempdir().unwrap();
+        let out_root = tempfile::tempdir().unwrap();
+        let mut report = ConversionReport::new();
+
+        convert_config(
+            laravel_root.path(),
+            out_root.path(),
+            migrations::TargetDriver::Sqlite,
+            &mut report,
+        )
+        .unwrap();
+
+        let code = std::fs::read_to_string(out_root.path().join("config/app.rs")).unwrap();
+        assert!(
+            code.contains(r#"larust_support::config_env::env_or("SESSION_DRIVER", "file")"#),
+            "a converted sqlite app must default session_driver to \"file\":\n{code}"
+        );
+    }
+
+    #[test]
+    fn convert_config_leaves_mysql_apps_on_the_generic_database_session_default() {
+        let laravel_root = tempfile::tempdir().unwrap();
+        let out_root = tempfile::tempdir().unwrap();
+        let mut report = ConversionReport::new();
+
+        convert_config(
+            laravel_root.path(),
+            out_root.path(),
+            migrations::TargetDriver::MySql,
+            &mut report,
+        )
+        .unwrap();
+
+        let code = std::fs::read_to_string(out_root.path().join("config/app.rs")).unwrap();
+        assert!(
+            code.contains(r#"larust_support::config_env::env_or("SESSION_DRIVER", "database")"#),
+            "a converted mysql app has its own concurrent-writer story - it should keep the \
+             generic default:\n{code}"
+        );
+    }
 
     /// Runs the full `xr convert` pipeline against the hand-written fixture
     /// Laravel app (`larust-convert/tests/fixtures/sample-laravel-app`) and

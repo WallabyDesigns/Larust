@@ -2442,3 +2442,51 @@ isn't needed to reproduce this: a type whose `Serialize` impl always
 errors exercises the identical `put(...).await` failure path a corrupted
 database would, and `remember` must still return `Ok` regardless of *why*
 `put` failed.
+
+## A `@wire(...)` page's SQLite throughput collapses under rollback-journal mode - it's not WAL, it's the session write
+
+**Symptom:** investigating a 12% `GET /posts` gap against Laravel Rust's
+own beta release (see `benchmarks/posts-list-comparison/README.md`),
+disabling this framework's `PRAGMA journal_mode = WAL` *should* have
+closed the gap if WAL's own reader overhead were the cause - it made
+throughput dramatically worse instead (~3x on `demo`'s real `/posts`
+page), with the server log full of `sqlx::pool::acquire` "exceeded slow
+threshold" warnings. An isolated microbenchmark of the same `SELECT`,
+with no HTTP framework or session middleware in the loop at all, had
+shown the *opposite* result (rollback-journal ~9.7% faster) - the
+isolated version was measuring the wrong thing.
+
+**Why:** `larust-live`'s Wire (Livewire-style reactive component) system
+writes `session.insert("__wire_components", ...)` on *every* full-page
+GET through an `@wire(...)` mount point, by design - see `state.rs`'s own
+doc comment: "stale/orphaned entries are expected on every page view, not
+a bug." With `SESSION_DRIVER` defaulting to `"database"`, that single
+`session.insert` sets `tower_sessions`' `is_modified` flag, which triggers
+a real `INSERT ... ON CONFLICT DO UPDATE` against the `sessions` table -
+confirmed directly via `sqlx::query` tracing on a single request, with no
+other write anywhere on the same path (CSRF only touches the session on
+state-changing methods; locale negotiation only reads). That write goes
+through the same `max_connections = 1` SQLite writer pool the app's own
+`posts` data lives in. Under WAL, a writer's commit doesn't block
+concurrent readers, so this is merely a real but survivable tax (~14x
+throughput lost on `demo`'s own `/posts` page, measured). Under
+rollback-journal, a writer transaction blocks every reader until it
+commits - and since every *request*, not just occasional ones, holds that
+single writer connection for a session upsert, the read-only pool starves
+outright.
+
+**Fix:** `SESSION_DRIVER` now defaults to `"file"`, not `"database"`, for
+freshly scaffolded and converted SQLite apps specifically -
+`crates/larust-cli/src/scaffold.rs`'s `config_app_rs` and
+`crates/larust-cli/src/convert.rs`'s `convert_config`. MySQL/Postgres keep
+the `"database"` default; they have a real concurrent-writer story, not a
+single capped SQLite connection. An existing app can opt in the same way
+by setting `SESSION_DRIVER=file` in its own `.env` - no code change
+needed, since `larust_http::session::resolve_backend` already supported
+both drivers; only the *default* was wrong for SQLite. Laravel Rust has
+the identical default and schema (confirmed directly: its own
+CSRF-protected web router writes a session row on a plain 404), so this
+isn't a framework-specific flaw - just one that happened to surface first
+here because `demo`'s `/posts` page uses a Wire component. See
+`benchmarks/posts-list-comparison/README.md` for the full investigation
+and the measured numbers at each step.

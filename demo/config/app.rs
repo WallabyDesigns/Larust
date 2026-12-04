@@ -67,10 +67,14 @@ pub fn config() -> Value {
         "database"
     ));
 
-    config["session_driver"] = json!(larust_support::config_env::env_or(
-        "SESSION_DRIVER",
-        "database"
-    ));
+    // "file", not the generic "database" default: this app is SQLite-backed
+    // and uses `@wire(...)` components, which write to the session on every
+    // full-page GET by design (see `larust-live`'s `state.rs`) - routing
+    // that through the same single-writer-connection pool the app's own
+    // data lives in costs an order of magnitude of throughput. See
+    // `larust_cli::scaffold::config_app_rs`, which now defaults every new
+    // SQLite app the same way.
+    config["session_driver"] = json!(larust_support::config_env::env_or("SESSION_DRIVER", "file"));
 
     config["queue_driver"] = json!(larust_support::config_env::env_or(
         "QUEUE_DRIVER",

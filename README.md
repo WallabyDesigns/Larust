@@ -118,6 +118,76 @@ highlighting (directives, `{{ }}`/`{!! !!}` interpolation, `<Image>`/
 [`editors/vscode-larust/`](editors/vscode-larust/) for details and
 building from source.
 
+## Benchmark: Larust vs. Laravel Rust
+
+Laravel released an official Rust framework in beta on December 1, 2026
+(`laravel new --rust`, also built on Axum/Tokio/sqlx). On December 2, 2026 we
+built two minimal, equivalent apps - a `Post` model, a SQLite-backed `GET
+/posts` list endpoint, and a `POST /posts` create endpoint - and load-tested
+both with [`oha`](https://github.com/hatoo/oha) (`-z 15s -c 50`: 50
+concurrent connections sustained for 15 seconds), one phase at a time on the
+same machine. Both apps used release builds with matched `[profile.release]`
+settings (`lto = "thin"`, `strip = "symbols"`, `incremental = false`) and
+trimmed Cargo features (Laravel Rust's default `redis`/`sqs`/Postgres
+features dropped to just `database-sqlite`, matching Larust's own minimal
+default), seeded with 101 equal rows before each run.
+
+An early `GET /posts` result briefly favored Laravel Rust, which led to a
+deep investigation: disabling this framework's WAL mode, which should have
+closed the gap if WAL's reader overhead were the cause, instead made
+`demo`'s real `/posts` page roughly **3x slower**, not faster. The actual
+cause, confirmed via direct SQL tracing: `@wire(...)` components write a
+session row on *every* full-page load, by design - and with
+`SESSION_DRIVER` defaulting to `"database"`, that write went through the
+same single-writer-connection SQLite pool the app's own data lives in. WAL
+was never the problem; it was the only thing keeping that write from
+blocking every concurrent reader outright. **Fixed:** `xr new`/`xr convert`
+now default `session_driver` to `"file"` for SQLite apps specifically
+(MySQL/Postgres keep `"database"` - a real concurrent-writer story, not a
+capped single connection). Laravel Rust ships the identical `"database"`
+default and the identical `sessions` table shape, and pays the same cost on
+its own web router - this isn't a framework-specific flaw. Full write-up:
+[`docs/GOTCHAS.md`](docs/GOTCHAS.md).
+
+The original `GET /posts` comparison used a now-deleted throwaway harness
+and can't be re-verified, so it isn't reported below. In its place: a lean,
+apples-to-apples re-test built after the fix above - a bare
+`Post::query().get()` through each framework's own session-free API router,
+confirmed via SQL tracing to touch nothing but `SELECT * FROM posts` on
+either side. The `POST` result is unrelated to that investigation and
+stands as originally measured.
+
+| Workload | Framework | Req/s | Avg latency | p99 | p99.9 | Errors |
+|---|---|---|---|---|---|---|
+| `GET /posts` (lean, 101 rows) | **Larust** | ~80,875 | 0.6 ms | - | - | 0 |
+| `GET /posts` (lean, 101 rows) | Laravel Rust | ~3,025 | 16.5 ms | - | - | 0 |
+| `POST /posts` (create) | **Larust** | 337 | 148.9 ms | 158.3 ms | 161.2 ms | 0 |
+| `POST /posts` (create) | Laravel Rust | 98 | 506.4 ms | 5.18 s | 7.59 s | 14 HTTP 500s + 50 client timeouts |
+
+Release-build binary size (matched profiles): **Larust 15.1 MiB** vs.
+Laravel Rust 31.0 MiB.
+
+**Caveats, read before drawing conclusions:**
+
+- Single machine, no process isolation, one 15-second run per phase - this is
+  directional, not a rigorous statistical benchmark.
+- Laravel Rust is a one-day-old public beta; Larust has had substantially
+  more tuning. This is not a maturity-matched comparison.
+- `GET /posts` above is a narrow, fully-verified result (no session/CSRF/
+  cache middleware on either side), not a full-app benchmark - a full-app
+  comparison would need its own matched methodology on both sides to mean
+  anything. See
+  [`benchmarks/posts-list-comparison/README.md`](benchmarks/posts-list-comparison/README.md)
+  for the full methodology and the source files needed to reproduce both
+  sides.
+- The `POST` gap traces to one concrete design choice, not a general speed
+  difference: under 50-way concurrent writes, Laravel Rust's SQLite pool
+  permits concurrent writer connections and hits SQLite's own single-writer
+  limit (`(code: 5) database is locked`) once its busy-timeout expires.
+  Larust's ORM pool uses a single dedicated SQLite writer connection
+  specifically to avoid this failure mode - the numbers above reflect that
+  one architectural decision, not a verdict on either framework overall.
+
 ## Repository layout
 
 ```text

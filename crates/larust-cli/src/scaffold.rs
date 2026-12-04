@@ -1856,7 +1856,10 @@ fn scaffold(
     )?;
     write_file(&root.join("routes/api.rs"), ROUTES_API_RS)?;
     write_file(&root.join("routes/console.rs"), ROUTES_CONSOLE_RS)?;
-    write_file(&root.join("config/app.rs"), config_app_rs(&app_name))?;
+    write_file(
+        &root.join("config/app.rs"),
+        config_app_rs(&app_name, db_driver_feature),
+    )?;
     write_file(
         &root.join("config/database.rs"),
         config_template::render_database_config_rs(),
@@ -2360,7 +2363,7 @@ fn tauri_conf_json(app_name: &str) -> String {
     )
 }
 
-fn config_app_rs(app_name: &str) -> String {
+fn config_app_rs(app_name: &str, db_driver_feature: &str) -> String {
     let mut defaults = HashMap::new();
     defaults.insert("app_name", format!("{app_name:?}"));
     // Local-dev-friendly: `false` is `Config`'s own generic default
@@ -2369,6 +2372,20 @@ fn config_app_rs(app_name: &str) -> String {
     // line already carries, kept here too as this file's own fallback if
     // `.env` ever goes missing.
     defaults.insert("app_debug", "true".to_string());
+    // SQLite only: `Config`'s own generic default (`"database"`) routes
+    // every session write - including the one `larust-live` makes on
+    // *every* full-page `@wire(...)` GET, by design, see that crate's
+    // `state.rs` - through the same single-writer-connection SQLite pool
+    // the app's own data lives in. Measured directly: that write alone
+    // costs ~14x throughput even under WAL, and collapses pool
+    // acquisition under the non-WAL journal mode (repeated
+    // `sqlx::pool::acquire` "exceeded slow threshold" warnings). MySQL/
+    // Postgres don't share this risk - a real server with its own
+    // concurrent-writer story, not one `max_connections` capped at 1 -
+    // so they keep the generic default.
+    if db_driver_feature == "sqlite" {
+        defaults.insert("session_driver", "\"file\"".to_string());
+    }
     config_template::render_app_config_rs(&defaults, &[])
 }
 
@@ -3043,6 +3060,31 @@ mod tests {
         );
 
         fs::remove_dir_all(&out_dir).unwrap();
+    }
+
+    #[test]
+    fn config_app_rs_defaults_sqlite_apps_to_file_sessions() {
+        let code = config_app_rs("blog", "sqlite");
+
+        assert!(
+            code.contains(r#"larust_support::config_env::env_or("SESSION_DRIVER", "file")"#),
+            "a plain sqlite `xr new` must default session_driver to \"file\", not the generic \
+             \"database\" default - every `@wire(...)` page load writes to the session, which \
+             would otherwise contend with the app's own single-writer sqlite pool:\n{code}"
+        );
+    }
+
+    #[test]
+    fn config_app_rs_leaves_mysql_and_postgres_apps_on_the_generic_database_session_default() {
+        for driver_feature in ["mysql", "postgres"] {
+            let code = config_app_rs("blog", driver_feature);
+
+            assert!(
+                code.contains(r#"larust_support::config_env::env_or("SESSION_DRIVER", "database")"#),
+                "{driver_feature} has its own concurrent-writer story, not a single \
+                 `max_connections`-capped sqlite pool - it should keep the generic default:\n{code}"
+            );
+        }
     }
 
     #[test]
