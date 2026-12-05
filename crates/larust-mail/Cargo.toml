@@ -13,6 +13,12 @@ larust-queue = { workspace = true }
 tracing = { workspace = true }
 lettre = { workspace = true }
 serde = { workspace = true }
+# No direct use beyond the one test below - exists to pull `prefer-post-
+# quantum` onto the same rustls instance `lettre`'s `tokio1-rustls`/
+# `aws-lc-rs` features build against (see the workspace `rustls` entry's
+# own comment in the root Cargo.toml for why `lettre` can't request this
+# itself).
+rustls = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -261,4 +261,52 @@ mod tests {
         config.mail_password = "secret".to_string();
         assert!(build_transport(&config).is_ok());
     }
+
+    /// Guards the actual point of depending on `aws-lc-rs` over `ring` for
+    /// `lettre`'s rustls backend (see this crate's own `Cargo.toml` and the
+    /// workspace `rustls` entry's comment): the hybrid X25519+ML-KEM key
+    /// exchange group must be *first* in the provider's offered list, not
+    /// merely present - `rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS`
+    /// always includes it either way, just last (least-preferred) unless
+    /// the `prefer-post-quantum` feature moves it to the front. A future
+    /// change that drops that feature, or drops `aws-lc-rs` back to
+    /// `ring` (which has no post-quantum group at all), would leave this
+    /// crate silently negotiating classical-only key exchange again - this
+    /// test catches that before a production SMTP connection would.
+    ///
+    /// Confirmed by reading `lettre`'s own `rustls_crypto.rs`: it checks
+    /// the *process-global* `rustls::crypto::CryptoProvider::get_default()`
+    /// first, and only builds the `aws_lc_rs` provider this test checks
+    /// if nothing has installed a global default yet - `lettre` never
+    /// calls `install_default()` itself, and exposes no way to pin a
+    /// provider on `AsyncSmtpTransport` directly. So this test (correctly)
+    /// proves the *provider* prefers post-quantum; it can't prove a real
+    /// SMTP connection will, since that also depends on nothing else in
+    /// the process ever calling `CryptoProvider::install_default()` with a
+    /// non-PQ provider first. Checked directly: nothing in this workspace
+    /// does that today (`reqwest`, pulled in elsewhere for its own
+    /// `ring`-backed rustls-tls, follows the identical
+    /// check-global-else-build-locally pattern without installing either -
+    /// confirmed empirically, not just by reading the source), so the two
+    /// backends currently coexist without collision. That's incidental,
+    /// not enforced - it would stop holding the moment any future
+    /// dependency or app code calls `install_default()` for an unrelated
+    /// reason. Closing that gap fully needs a real/mocked TLS handshake
+    /// through `build_transport` inspecting the actual ClientHello, which
+    /// is a bigger test than this one.
+    #[test]
+    fn smtp_tls_prefers_post_quantum_key_exchange() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let preferred = provider
+            .kx_groups
+            .first()
+            .expect("a crypto provider always offers at least one key exchange group");
+        assert_eq!(
+            preferred.name(),
+            rustls::NamedGroup::X25519MLKEM768,
+            "expected the hybrid ML-KEM group first; got {:?} - is the \
+             `prefer-post-quantum` feature still enabled on rustls?",
+            preferred.name()
+        );
+    }
 }

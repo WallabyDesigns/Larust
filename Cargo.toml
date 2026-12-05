@@ -109,7 +109,21 @@ ctrlc = { version = "3", features = ["termination"] }
 futures-core = "0.3"
 tower-http = { version = "0.7", features = ["catch-panic", "fs", "set-header"] }
 ammonia = "4"
-lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls"] }
+# `aws-lc-rs`, not the `tokio1-rustls-tls` convenience bundle (which
+# hardcodes rustls's `ring` backend) - `ring` has no post-quantum key
+# exchange support at all, while rustls's `aws-lc-rs` backend gets
+# hybrid ML-KEM (`prefer-post-quantum`, see the `rustls` entry below)
+# for free. `tokio1-rustls` + `webpki-roots` is `tokio1-rustls-tls`'s own
+# definition minus its hardcoded `ring`.
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots"] }
+# Feature-only: Larust has no direct use for `rustls` itself, but this
+# pulls `prefer-post-quantum` (hybrid X25519+ML-KEM key exchange, NIST
+# FIPS 203) onto the *same* rustls instance `lettre` builds against
+# (Cargo unifies features across one shared dependency) - `lettre` has
+# no feature of its own for this, only for which backend (`ring`/
+# `aws-lc-rs`) it uses. `larust-mail` is where this is actually
+# referenced, to keep the "why" next to the one crate that cares.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
 cron = "0.17"
 chrono = "0.4"
 sha2 = "0.10"
