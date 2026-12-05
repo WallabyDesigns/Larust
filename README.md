@@ -2,6 +2,8 @@
 
 # Larust
 
+[![larust-core downloads](https://img.shields.io/crates/d/larust-core.svg)](https://crates.io/crates/larust-core)
+
 A Laravel-shaped web framework for Rust. Larust gives Laravel developers a
 familiar application structure—routing, validation, templates, an ORM, and
 `xr` CLI commands, while keeping the underlying application ordinary,
