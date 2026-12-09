@@ -1,6 +1,6 @@
 //! PHP/Laravel-style `date()` formatting - not a general date-parsing or
 //! date-arithmetic library, just enough to format an already-known
-//! `chrono::DateTime<Utc>` using PHP's own format-character vocabulary
+//! `time::UtcDateTime` using PHP's own format-character vocabulary
 //! (`Y`, `m`, `d`, `F`, `j`, `S`, ...), so a converted Blade `date('Y-m-d')`
 //! call reads the same as the Laravel source it came from.
 //!
@@ -24,13 +24,24 @@
 //! of them, a deliberate best-effort choice for this specific helper
 //! (unlike the *converter's* own convert-time refusals, which are about
 //! what's safe to auto-*generate*, not what's safe to *run*).
+//!
+//! Built on `time`, not `chrono` - `chrono` is unmaintained with no fixed
+//! upgrade path (RUSTSEC-2026-0543, see `.cargo/audit.toml`). `UtcDateTime`
+//! is the precise analog of chrono's `DateTime<Utc>`: statically
+//! guaranteed UTC (no runtime offset field to get wrong), unlike the more
+//! general `OffsetDateTime`. `time` has no strftime-style `%Y`-specifier
+//! formatting at all, so every PHP code below reads a typed component
+//! directly (`.year()`, `.month()`, ...) and formats it by hand - the same
+//! "deterministic, mechanical computation" approach this file's own `S`
+//! (ordinal suffix) already used even under chrono, now applied uniformly.
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
+use time::macros::format_description;
+use time::{Date, PlainDateTime, UtcDateTime};
 
 /// The current instant - `larust_support::date::now()`, Laravel's own
 /// `now()` helper (`rust-laravel.md`'s "helpers worth preserving" list).
-pub fn now() -> DateTime<Utc> {
-    Utc::now()
+pub fn now() -> UtcDateTime {
+    UtcDateTime::now()
 }
 
 /// See this module's own doc comment for exactly what this does and
@@ -38,16 +49,19 @@ pub fn now() -> DateTime<Utc> {
 /// MySQL/Eloquent's own `created_at`/`updated_at` format
 /// (`2026-08-17 12:00:00`), then a bare date (`2026-08-17`) - falls back
 /// to [`now`] if none match.
-pub fn strtotime(s: &str) -> DateTime<Utc> {
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return dt.with_timezone(&Utc);
+pub fn strtotime(s: &str) -> UtcDateTime {
+    if let Ok(dt) = UtcDateTime::parse(s, &time::format_description::well_known::Rfc3339) {
+        return dt;
     }
-    if let Ok(naive) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-        return DateTime::from_naive_utc_and_offset(naive, Utc);
+    if let Ok(naive) = PlainDateTime::parse(
+        s,
+        format_description!("[year]-[month]-[day] [hour]:[minute]:[second]"),
+    ) {
+        return naive.as_utc();
     }
-    if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        if let Some(naive) = date.and_hms_opt(0, 0, 0) {
-            return DateTime::from_naive_utc_and_offset(naive, Utc);
+    if let Ok(date) = Date::parse(s, format_description!("[year]-[month]-[day]")) {
+        if let Ok(naive) = date.with_hms(0, 0, 0) {
+            return naive.as_utc();
         }
     }
     now()
@@ -64,35 +78,37 @@ pub fn strtotime(s: &str) -> DateTime<Utc> {
 /// string containing a character outside this exact set before it ever
 /// generates a call to this function - nothing reaches this function at
 /// runtime that wasn't already vetted at convert time.
-pub fn format(when: DateTime<Utc>, php_format: &str) -> String {
+pub fn format(when: UtcDateTime, php_format: &str) -> String {
     let mut out = String::with_capacity(php_format.len());
     for ch in php_format.chars() {
         match ch {
-            'Y' => out.push_str(&when.format("%Y").to_string()),
-            'y' => out.push_str(&when.format("%y").to_string()),
-            'm' => out.push_str(&when.format("%m").to_string()),
-            'n' => out.push_str(&when.format("%-m").to_string()),
-            'd' => out.push_str(&when.format("%d").to_string()),
-            'j' => out.push_str(&when.format("%-d").to_string()),
-            'F' => out.push_str(&when.format("%B").to_string()),
-            'M' => out.push_str(&when.format("%b").to_string()),
-            'l' => out.push_str(&when.format("%A").to_string()),
-            'D' => out.push_str(&when.format("%a").to_string()),
-            'H' => out.push_str(&when.format("%H").to_string()),
-            'G' => out.push_str(&when.format("%-H").to_string()),
-            'h' => out.push_str(&when.format("%I").to_string()),
-            'g' => out.push_str(&when.format("%-I").to_string()),
-            'i' => out.push_str(&when.format("%M").to_string()),
-            's' => out.push_str(&when.format("%S").to_string()),
-            'A' => out.push_str(&when.format("%p").to_string()),
-            'a' => out.push_str(&when.format("%P").to_string()),
-            'N' => out.push_str(&when.format("%u").to_string()),
-            'w' => out.push_str(&when.format("%w").to_string()),
+            'Y' => out.push_str(&when.year().to_string()),
+            'y' => out.push_str(&format!("{:02}", when.year().rem_euclid(100))),
+            'm' => out.push_str(&format!("{:02}", when.month() as u8)),
+            'n' => out.push_str(&(when.month() as u8).to_string()),
+            'd' => out.push_str(&format!("{:02}", when.day())),
+            'j' => out.push_str(&when.day().to_string()),
+            'F' => out.push_str(&when.month().to_string()),
+            'M' => out.push_str(&when.month().to_string()[..3]),
+            'l' => out.push_str(&when.weekday().to_string()),
+            'D' => out.push_str(&when.weekday().to_string()[..3]),
+            'H' => out.push_str(&format!("{:02}", when.hour())),
+            'G' => out.push_str(&when.hour().to_string()),
+            'h' => out.push_str(&format!("{:02}", hour_12(when.hour()))),
+            'g' => out.push_str(&hour_12(when.hour()).to_string()),
+            'i' => out.push_str(&format!("{:02}", when.minute())),
+            's' => out.push_str(&format!("{:02}", when.second())),
+            'A' => out.push_str(if when.hour() < 12 { "AM" } else { "PM" }),
+            'a' => out.push_str(if when.hour() < 12 { "am" } else { "pm" }),
+            // ISO-8601 day of week: Monday = 1 ... Sunday = 7.
+            'N' => out.push_str(&when.weekday().number_from_monday().to_string()),
+            // Sunday = 0 ... Saturday = 6.
+            'w' => out.push_str(&when.weekday().number_days_from_sunday().to_string()),
             // The English ordinal suffix (`1st`, `2nd`, `3rd`, `4th`, ...,
             // `11th`, `12th`, `13th`, `21st`, ...) - PHP's own `date('S')`.
-            // No `strftime` specifier expresses this (chrono included); a
-            // deterministic, mechanical computation from the day-of-month,
-            // not a guess.
+            // A deterministic, mechanical computation from the day-of-
+            // month, not a guess - `time` has no built-in equivalent
+            // either.
             'S' => out.push_str(ordinal_suffix(when.day())),
             other => out.push(other),
         }
@@ -100,10 +116,19 @@ pub fn format(when: DateTime<Utc>, php_format: &str) -> String {
     out
 }
 
+/// PHP's 12-hour format never shows `0` - midnight and noon are both
+/// `12`. `when.hour()` is always `0..=23`.
+fn hour_12(hour_24: u8) -> u8 {
+    match hour_24 % 12 {
+        0 => 12,
+        other => other,
+    }
+}
+
 /// `11`/`12`/`13` (and `111`/`112`/`113`, ...) are `"th"` even though they
 /// end in `1`/`2`/`3` - the standard English ordinal-suffix exception,
 /// checked via `% 100` before the normal `% 10` rule.
-fn ordinal_suffix(day: u32) -> &'static str {
+fn ordinal_suffix(day: u8) -> &'static str {
     match day % 100 {
         11..=13 => "th",
         _ => match day % 10 {
@@ -118,10 +143,13 @@ fn ordinal_suffix(day: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use time::{Month, Time};
 
-    fn sample(year: i32, month: u32, day: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(year, month, day, 14, 5, 9).unwrap()
+    fn sample(year: i32, month: u8, day: u8) -> UtcDateTime {
+        Date::from_calendar_date(year, Month::try_from(month).unwrap(), day)
+            .unwrap()
+            .with_time(Time::from_hms(14, 5, 9).unwrap())
+            .as_utc()
     }
 
     #[test]
@@ -172,7 +200,7 @@ mod tests {
 
     #[test]
     fn strtotime_falls_back_to_now_for_an_unrecognized_string() {
-        let before = Utc::now();
+        let before = now();
         let parsed = strtotime("next monday");
         assert!(parsed >= before);
     }

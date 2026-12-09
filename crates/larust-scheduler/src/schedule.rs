@@ -1,4 +1,5 @@
-use chrono::{DateTime, Utc};
+use jiff_cron::jiff::tz::TimeZone;
+use jiff_cron::jiff::{Timestamp, Zoned};
 use larust_core::AppError;
 use larust_orm::Backend;
 use sqlx::AnyPool;
@@ -7,11 +8,20 @@ use std::pin::Pin;
 use std::str::FromStr;
 use std::time::Duration;
 
+/// The current instant, always UTC - this scheduler has no concept of a
+/// local/named timezone anywhere (every fluent method's own doc comment
+/// already says "UTC"), so this is the one place that fact gets encoded,
+/// rather than spelling out `Timestamp::now().to_zoned(TimeZone::UTC)` at
+/// both call sites below.
+fn now_utc() -> Zoned {
+    Timestamp::now().to_zoned(TimeZone::UTC)
+}
+
 type BoxedTask =
     Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send>> + Send + Sync>;
 
 struct Entry {
-    cron: cron::Schedule,
+    cron: jiff_cron::Schedule,
     task: BoxedTask,
     name: Option<String>,
     /// See [`Schedule::on_one_server`].
@@ -43,9 +53,9 @@ impl Schedule {
 
     /// Escape hatch for any frequency the fluent methods below don't cover
     /// directly (e.g. `"0 */5 * * * * *"` for every 5 minutes). Uses the
-    /// `cron` crate's own **7-field extended dialect** - seconds, minutes,
-    /// hours, day-of-month, month, day-of-week, year - not Laravel's
-    /// classic 5-field Unix cron format.
+    /// `jiff-cron` crate's own **7-field extended dialect** - seconds,
+    /// minutes, hours, day-of-month, month, day-of-week, year - not
+    /// Laravel's classic 5-field Unix cron format.
     ///
     /// Panics on an invalid expression: this is a startup-time
     /// configuration mistake, not a runtime condition - the same
@@ -58,11 +68,11 @@ impl Schedule {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), AppError>> + Send + 'static,
     {
-        let parsed = cron::Schedule::from_str(expr).unwrap_or_else(|error| {
+        let parsed = jiff_cron::Schedule::from_str(expr).unwrap_or_else(|error| {
             panic!(
-                "invalid cron expression {expr:?}: {error} -- Schedule::cron uses the `cron` \
-                 crate's 7-field dialect (sec min hour day-of-month month day-of-week year), \
-                 not the classic 5-field Unix cron format"
+                "invalid cron expression {expr:?}: {error} -- Schedule::cron uses the \
+                 `jiff-cron` crate's 7-field dialect (sec min hour day-of-month month \
+                 day-of-week year), not the classic 5-field Unix cron format"
             )
         });
         self.entries.push(Entry {
@@ -279,12 +289,12 @@ async fn ensure_lock_table(pool: &AnyPool) -> Result<(), AppError> {
 /// if another process already claimed this exact `(task_name, at)` pair
 /// first (the caller should skip it). See [`Schedule::on_one_server`]'s
 /// own doc comment for the full design rationale.
-async fn claim(task_name: &str, at: DateTime<Utc>) -> Result<bool, AppError> {
+async fn claim(task_name: &str, at: &Zoned) -> Result<bool, AppError> {
     let pool = larust_orm::pool()?;
     ensure_lock_table(pool).await?;
 
     let backend = larust_orm::backend();
-    let scheduled_for = at.timestamp();
+    let scheduled_for = at.timestamp().as_second();
 
     let prune_sql = format!(
         "DELETE FROM scheduler_locks WHERE task_name = {} AND scheduled_for_unix < {}",
@@ -333,9 +343,9 @@ async fn claim(task_name: &str, at: DateTime<Utc>) -> Result<bool, AppError> {
 /// `larust_events::dispatch`'s "a listener that can fail should log its
 /// own error rather than short-circuit the others" and the queue worker's
 /// "a failed job is recorded, the loop continues."
-async fn run_due(schedule: &Schedule, at: DateTime<Utc>) {
+async fn run_due(schedule: &Schedule, at: &Zoned) {
     for entry in &schedule.entries {
-        if !entry.cron.includes(at) {
+        if !entry.cron.includes(at.clone()) {
             continue;
         }
 
@@ -416,16 +426,25 @@ pub async fn work(schedule: Schedule) -> Result<(), AppError> {
     tracing::info!("scheduler worker started");
     loop {
         interval.tick().await;
-        run_due(&schedule, Utc::now()).await;
+        run_due(&schedule, &now_utc()).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff_cron::jiff::civil::Date;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// Builds a specific UTC instant for a test fixture - the jiff
+    /// equivalent of chrono's `Utc.with_ymd_and_hms(...)`.
+    fn utc(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> Zoned {
+        Date::constant(year, month, day)
+            .at(hour, minute, second, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap()
+    }
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -500,13 +519,13 @@ mod tests {
             }
         });
 
-        let matching = Utc.with_ymd_and_hms(2026, 8, 15, 9, 30, 0).unwrap();
-        let not_matching = Utc.with_ymd_and_hms(2026, 8, 15, 9, 31, 0).unwrap();
+        let matching = utc(2026, 8, 15, 9, 30, 0);
+        let not_matching = utc(2026, 8, 15, 9, 31, 0);
 
-        run_due(&schedule, not_matching).await;
+        run_due(&schedule, &not_matching).await;
         assert_eq!(matching_calls.load(Ordering::SeqCst), 0);
 
-        run_due(&schedule, matching).await;
+        run_due(&schedule, &matching).await;
         assert_eq!(matching_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -529,8 +548,8 @@ mod tests {
                 }
             });
 
-        let at = Utc.with_ymd_and_hms(2026, 8, 15, 12, 0, 0).unwrap();
-        run_due(&schedule, at).await;
+        let at = utc(2026, 8, 15, 12, 0, 0);
+        run_due(&schedule, &at).await;
 
         assert_eq!(
             good_calls.load(Ordering::SeqCst),
@@ -578,22 +597,22 @@ mod tests {
         let database_url = format!("sqlite://{}/test.sqlite", dir.display());
         larust_orm::connect(&database_url).await.unwrap();
 
-        let at = Utc.with_ymd_and_hms(2026, 8, 15, 9, 30, 0).unwrap();
-        let later = Utc.with_ymd_and_hms(2026, 8, 15, 10, 30, 0).unwrap();
+        let at = utc(2026, 8, 15, 9, 30, 0);
+        let later = utc(2026, 8, 15, 10, 30, 0);
 
         // First claimer for a given (task, occurrence) wins.
-        assert!(claim("report-task", at).await.unwrap());
+        assert!(claim("report-task", &at).await.unwrap());
         // A second claim attempt for the exact same (task, occurrence)
         // loses - this is the whole mechanism: a losing claimer must see
         // `Ok(false)`, not an error, since losing a race is the expected,
         // routine outcome for every process but the first.
-        assert!(!claim("report-task", at).await.unwrap());
+        assert!(!claim("report-task", &at).await.unwrap());
         // A different task at the same instant is unaffected - the lock
         // key is the pair, not just the timestamp.
-        assert!(claim("other-task", at).await.unwrap());
+        assert!(claim("other-task", &at).await.unwrap());
         // The same task at a different occurrence is unaffected either -
         // the lock key is the pair, not just the task name.
-        assert!(claim("report-task", later).await.unwrap());
+        assert!(claim("report-task", &later).await.unwrap());
 
         // End-to-end through `run_due`: an `.on_one_server()` task whose
         // occurrence is already claimed does not run; one that hasn't
@@ -623,9 +642,9 @@ mod tests {
             .name("fresh-task")
             .on_one_server();
 
-        let eleven = Utc.with_ymd_and_hms(2026, 8, 15, 11, 0, 0).unwrap();
-        claim("report-task", eleven).await.unwrap(); // pre-claim by "another process"
-        run_due(&schedule, eleven).await;
+        let eleven = utc(2026, 8, 15, 11, 0, 0);
+        claim("report-task", &eleven).await.unwrap(); // pre-claim by "another process"
+        run_due(&schedule, &eleven).await;
 
         assert_eq!(
             already_claimed_calls.load(Ordering::SeqCst),
