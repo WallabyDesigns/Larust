@@ -56,6 +56,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  audit:
+    name: Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # A prebuilt binary, not `cargo install cargo-audit` - the latter
+      # compiles cargo-audit's own ~300-crate dependency tree from source
+      # on every run (a couple of minutes added to every PR for no reason).
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Reads `.cargo/audit.toml` directly (the plain CLI does; the
+      # `rustsec/audit-check` Action does not - confirmed from its own
+      # source, a real, documented footgun for exactly this setup) - that
+      # file is this project's one, reviewed source of truth for which
+      # advisories are accepted exceptions and why.
+      - run: cargo audit
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

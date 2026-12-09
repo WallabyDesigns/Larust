@@ -55,6 +55,7 @@
 **/storage/framework/testing/*
 **/storage/logs/*
 **/storage/releases/*
+**/storage/sessions/*
 !**/storage/**/.gitkeep
 !**/storage/**/.gitignore
 

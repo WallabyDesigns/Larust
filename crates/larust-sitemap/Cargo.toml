@@ -9,5 +9,5 @@ homepage.workspace = true
 
 [dependencies]
 axum = { workspace = true }
-chrono = { workspace = true }
+time = { workspace = true }
 larust-http = { workspace = true }

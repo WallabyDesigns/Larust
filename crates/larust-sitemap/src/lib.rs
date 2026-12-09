@@ -42,7 +42,7 @@
 
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
+use time::UtcDateTime;
 
 /// Laravel's own `changefreq` vocabulary - advisory only, per the sitemap
 /// protocol spec (crawlers aren't required to honor it).
@@ -78,7 +78,7 @@ impl ChangeFreq {
 #[derive(Debug, Clone)]
 pub struct SitemapEntry {
     loc: String,
-    last_modified: Option<DateTime<Utc>>,
+    last_modified: Option<UtcDateTime>,
     change_freq: Option<ChangeFreq>,
     priority: Option<f32>,
 }
@@ -96,7 +96,7 @@ impl SitemapEntry {
         }
     }
 
-    pub fn last_modified(mut self, when: DateTime<Utc>) -> Self {
+    pub fn last_modified(mut self, when: UtcDateTime) -> Self {
         self.last_modified = Some(when);
         self
     }
@@ -156,7 +156,7 @@ pub fn build_xml(entries: &[SitemapEntry]) -> String {
         if let Some(last_modified) = entry.last_modified {
             xml.push_str(&format!(
                 "    <lastmod>{}</lastmod>\n",
-                last_modified.to_rfc3339()
+                to_rfc3339(last_modified)
             ));
         }
         if let Some(change_freq) = entry.change_freq {
@@ -172,6 +172,23 @@ pub fn build_xml(entries: &[SitemapEntry]) -> String {
     }
     xml.push_str("</urlset>\n");
     xml
+}
+
+/// RFC 3339, UTC-offset form (`2026-08-23T12:00:00+00:00`) - matches what
+/// this crate always emitted under `chrono::DateTime::to_rfc3339()`.
+/// Deliberately not `time`'s own built-in `Rfc3339` formatter: that one
+/// renders a UTC offset as a bare `Z` (equally valid RFC 3339, but a real
+/// byte-level output change this crate's callers never asked for).
+fn to_rfc3339(when: UtcDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
+        when.year(),
+        when.month() as u8,
+        when.day(),
+        when.hour(),
+        when.minute(),
+        when.second()
+    )
 }
 
 /// XML-escapes `&`/`<`/`>` - the only characters that can break `<loc>`'s
@@ -206,7 +223,7 @@ pub fn response(entries: &[SitemapEntry]) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use time::Month;
 
     #[test]
     fn build_xml_produces_an_empty_urlset_for_no_entries() {
@@ -230,7 +247,10 @@ mod tests {
 
     #[test]
     fn build_xml_includes_every_set_field() {
-        let when = Utc.with_ymd_and_hms(2026, 8, 23, 12, 0, 0).unwrap();
+        let when = time::Date::from_calendar_date(2026, Month::August, 23)
+            .unwrap()
+            .with_time(time::Time::from_hms(12, 0, 0).unwrap())
+            .as_utc();
         let entries = [SitemapEntry::new("https://example.test/posts/1")
             .last_modified(when)
             .change_freq(ChangeFreq::Weekly)

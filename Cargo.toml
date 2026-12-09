@@ -99,7 +99,13 @@ tower-sessions = "0.13"
 async-trait = "0.1"
 # Matches `tower_sessions::session::Record.expiry_date`'s own type - used
 # only in `larust-http`'s session store tests to build a `Record` by hand.
-time = "0.3"
+# Also `larust-support`/`larust-sitemap`'s chrono replacement (RUSTSEC-
+# 2026-0543, no fixed upgrade available - see `.cargo/audit.toml`) - `
+# macros`/`parsing` are needed for `larust-support::date`'s `strtotime`;
+# plain component accessors (`.year()`/`.month()`/...) cover everything
+# else by hand, matching that module's own existing "deterministic,
+# mechanical computation" approach to `S`'s ordinal suffix.
+time = { version = "0.3", features = ["macros", "parsing"] }
 rand = "0.8"
 argon2 = "0.5"
 notify = "8"
@@ -124,8 +130,19 @@ lettre = { version = "0.11", default-features = false, features = ["builder", "s
 # `aws-lc-rs`) it uses. `larust-mail` is where this is actually
 # referenced, to keep the "why" next to the one crate that cares.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
-cron = "0.17"
-chrono = "0.4"
+# `larust-scheduler`'s cron-expression engine - replaces the `cron` crate,
+# whose own public API (`Schedule::upcoming`/`after`) was chrono-typed
+# (chrono is "unmaintained" per RUSTSEC-2026-0543 with no fixed upgrade
+# available, see `.cargo/audit.toml`). Built on `jiff`, not `time` like
+# this workspace's other former chrono consumers - there's no `time`-based
+# cron-expression crate; `jiff-cron` is purpose-built for exactly this
+# migration (confirmed: other real projects hitting the identical
+# RUSTSEC-2026-0543 advisory have independently converged on it). Always
+# referenced as `jiff_cron::jiff::*`, never a separate direct `jiff`
+# dependency - `jiff-cron` re-exports the exact `jiff` it was built
+# against (`pub use jiff;`), so there's no risk of two incompatible `jiff`
+# versions/types existing in the same build.
+jiff-cron = "0.3"
 sha2 = "0.10"
 # Stripe webhook signature verification (`larust-cashier-stripe`) - HMAC-SHA256
 # over the `Stripe-Signature` header's own `t=...,v1=...` scheme.

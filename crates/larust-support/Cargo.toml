@@ -10,7 +10,7 @@ homepage.workspace = true
 [dependencies]
 ammonia = { workspace = true }
 axum = { workspace = true }
-chrono = { workspace = true }
+time = { workspace = true }
 larust-auth = { workspace = true }
 # Explicit `path`, not `workspace = true`, for every one of the seven
 # crates below that has its own `sqlite`/`mysql`/`postgres` sqlx-driver
