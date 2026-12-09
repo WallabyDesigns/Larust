@@ -27,12 +27,9 @@
 //!   `<link>`, since CSS has no equivalent runtime auto-loading.
 
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
-
-const HOT_FILE: &str = "public/hot";
-const MANIFEST_FILE: &str = "public/build/manifest.json";
 
 /// Renders the `<link>`/`<script>` tags for `entries` (dotted-slash
 /// source paths, e.g. `"resources/css/app.min.css"` - exactly what the
@@ -42,10 +39,17 @@ const MANIFEST_FILE: &str = "public/build/manifest.json";
 /// build` at all - and silently skips any entry the manifest doesn't
 /// know about, rather than guessing a URL that might not exist.
 pub fn tags(entries: &[&str]) -> String {
-    if let Ok(hot) = std::fs::read_to_string(HOT_FILE) {
+    let public = larust_core::try_paths()
+        .map(|paths| paths.public())
+        .unwrap_or_else(|| PathBuf::from("public"));
+    tags_at(&public, entries)
+}
+
+fn tags_at(public: &Path, entries: &[&str]) -> String {
+    if let Ok(hot) = std::fs::read_to_string(public.join("hot")) {
         return dev_tags(hot.trim(), entries);
     }
-    let Some(manifest) = load_manifest() else {
+    let Some(manifest) = load_manifest(&public.join("build/manifest.json")) else {
         return String::new();
     };
     production_tags(&manifest, entries)
@@ -70,11 +74,11 @@ struct CachedManifest {
 
 static MANIFEST_CACHE: Mutex<Option<CachedManifest>> = Mutex::new(None);
 
-fn load_manifest() -> Option<Arc<Value>> {
-    let metadata = std::fs::metadata(MANIFEST_FILE).ok()?;
+fn load_manifest(path: &Path) -> Option<Arc<Value>> {
+    let metadata = std::fs::metadata(path).ok()?;
     let mtime = metadata.modified().ok();
     let len = metadata.len();
-    let canonical = std::fs::canonicalize(MANIFEST_FILE).ok()?;
+    let canonical = std::fs::canonicalize(path).ok()?;
 
     {
         let cache = MANIFEST_CACHE
@@ -87,7 +91,7 @@ fn load_manifest() -> Option<Arc<Value>> {
         }
     }
 
-    let manifest_text = std::fs::read_to_string(MANIFEST_FILE).ok()?;
+    let manifest_text = std::fs::read_to_string(path).ok()?;
     let value = Arc::new(serde_json::from_str::<Value>(&manifest_text).ok()?);
 
     let mut cache = MANIFEST_CACHE
@@ -144,7 +148,8 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    // `tags()` reads real relative paths (`public/hot`, `public/build/
+    // Without published application paths, `tags()` reads relative paths
+    // (`public/hot`, `public/build/
     // manifest.json`) off the process's own CWD - matching every other
     // runtime path in this framework (`AppPaths::default()` is CWD-based
     // too). Tests that need a specific CWD state serialize through this
@@ -160,6 +165,21 @@ mod tests {
         std::env::set_current_dir(dir.path()).unwrap();
         f();
         std::env::set_current_dir(original).unwrap();
+    }
+
+    #[test]
+    fn explicit_public_directory_selects_the_release_manifest_and_hot_file() {
+        let release = tempfile::tempdir().unwrap();
+        let public = release.path().join("public");
+        std::fs::create_dir_all(public.join("build")).unwrap();
+        std::fs::write(
+            public.join("build/manifest.json"),
+            r#"{"resources/js/app.js":{"file":"assets/release-v2.js"}}"#,
+        )
+        .unwrap();
+        assert!(tags_at(&public, &["resources/js/app.js"]).contains("/build/assets/release-v2.js"));
+        std::fs::write(public.join("hot"), "http://localhost:5199").unwrap();
+        assert!(tags_at(&public, &["resources/js/app.js"]).contains("localhost:5199/@vite/client"));
     }
 
     #[test]

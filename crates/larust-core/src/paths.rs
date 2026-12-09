@@ -13,15 +13,32 @@ static PATHS: OnceLock<AppPaths> = OnceLock::new();
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     root: PathBuf,
+    release_root: PathBuf,
 }
 
 impl AppPaths {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root = root.into();
+        Self {
+            release_root: root.clone(),
+            root,
+        }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Select immutable assets and migrations independently of mutable data.
+    /// `root()` remains the configuration, database and storage root. Existing
+    /// single-root applications retain exactly their previous paths.
+    pub fn with_release_root(mut self, release_root: impl Into<PathBuf>) -> Self {
+        self.release_root = release_root.into();
+        self
+    }
+
+    pub fn release_root(&self) -> &Path {
+        &self.release_root
     }
 
     pub fn env(&self) -> PathBuf {
@@ -29,7 +46,7 @@ impl AppPaths {
     }
 
     pub fn public(&self) -> PathBuf {
-        self.root.join("public")
+        self.release_root.join("public")
     }
 
     pub fn storage(&self) -> PathBuf {
@@ -59,7 +76,7 @@ impl AppPaths {
     }
 
     pub fn migrations(&self) -> PathBuf {
-        self.database().join("migrations")
+        self.release_root.join("database").join("migrations")
     }
 
     pub fn join(&self, relative: impl AsRef<Path>) -> PathBuf {
@@ -139,6 +156,38 @@ pub fn try_paths() -> Option<&'static AppPaths> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_layout_keeps_all_paths_under_one_root() {
+        let paths = AppPaths::new("installation");
+        assert_eq!(paths.root(), paths.release_root());
+        assert_eq!(paths.public(), Path::new("installation/public"));
+        assert_eq!(
+            paths.migrations(),
+            Path::new("installation/database/migrations")
+        );
+    }
+
+    #[test]
+    fn split_layout_keeps_configuration_database_logs_and_sessions_with_data() {
+        let paths = AppPaths::new("shared").with_release_root("releases/v2");
+        assert_eq!(paths.root(), Path::new("shared"));
+        assert_eq!(paths.env(), Path::new("shared/.env"));
+        assert_eq!(paths.database(), Path::new("shared/database"));
+        assert_eq!(paths.storage(), Path::new("shared/storage"));
+        assert_eq!(paths.logs(), Path::new("shared/storage/logs"));
+        assert_eq!(paths.sessions(), Path::new("shared/storage/sessions"));
+        assert_eq!(
+            paths.join("configuration"),
+            Path::new("shared/configuration")
+        );
+        assert_eq!(paths.release_root(), Path::new("releases/v2"));
+        assert_eq!(paths.public(), Path::new("releases/v2/public"));
+        assert_eq!(
+            paths.migrations(),
+            Path::new("releases/v2/database/migrations")
+        );
+    }
 
     #[test]
     fn env_app_root_uses_the_override_when_set() {

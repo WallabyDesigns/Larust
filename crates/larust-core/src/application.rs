@@ -171,7 +171,10 @@ impl Application {
         Self::with_paths(AppPaths::new(root), config)
     }
 
-    fn with_paths(paths: AppPaths, config: fn() -> serde_json::Value) -> Result<Self, AppError> {
+    /// Bootstrap with explicit data and release paths before loading `.env`,
+    /// initializing file logging or publishing session/static-asset locations.
+    /// Callers should supply absolute paths for service/installed deployments.
+    pub fn with_paths(paths: AppPaths, config: fn() -> serde_json::Value) -> Result<Self, AppError> {
         dotenvy::from_path(paths.env()).ok();
         let mut config = Config::from_value(&config())?;
         default_log_channel_to_file_if_stdio_detached(&mut config);
