@@ -2,6 +2,7 @@
 
 # Larust
 
+[![larust-core version](https://img.shields.io/crates/v/larust-core.svg)](https://crates.io/crates/larust-core)
 [![larust-core downloads](https://img.shields.io/crates/d/larust-core.svg)](https://crates.io/crates/larust-core)
 
 A Laravel-shaped web framework for Rust. Larust gives Laravel developers a
@@ -22,12 +23,13 @@ crates directly, no checkout required either.
 
 ## Status
 
-**v0.6.0 is the current development line.** The framework includes the core
+**Pre-1.0.** The version badge above always reflects the current published
+`larust-core` release - see [MILESTONES.md](MILESTONES.md) for the development
+history and [rust-laravel.md](rust-laravel.md) for the original design
+rationale and Laravel-to-Rust comparisons. The framework includes the core
 web stack, authentication, migrations and relationships, queues and
 scheduling, named console commands, optional integrations, and a Laravel
-conversion tool. See [MILESTONES.md](MILESTONES.md) for the development history
-and [rust-laravel.md](rust-laravel.md) for the original design rationale and
-Laravel-to-Rust comparisons.
+conversion tool.
 
 ## Quick start
 
