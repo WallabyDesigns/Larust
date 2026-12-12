@@ -44,6 +44,15 @@
 //! shield::authorize_ability(&user, Resource::Posts, Ability::Update).await?;  // straight to a 403
 //! ```
 //!
+//! ## Sharing a Filament app's database
+//!
+//! A port of a Filament app keeps the roles its admins already assigned:
+//!
+//! ```ignore
+//! larust_support::permission::use_storage(Storage::Spatie { model_type: "App\\Models\\User", guard: "web" });
+//! larust_support::shield::use_naming(Naming::FilamentShield);   // `view_any_blogs`
+//! ```
+//!
 //! ## Deliberately out of scope for this version
 //!
 //! - **No auto-discovery of resources.** An app lists its own resources by
@@ -109,6 +118,57 @@ impl Ability {
             Ability::Delete => "delete",
         }
     }
+
+    /// Filament Shield's spelling (`view_any`).
+    fn shield_prefix(self) -> &'static str {
+        match self {
+            Ability::ViewAny => "view_any",
+            Ability::View => "view",
+            Ability::Create => "create",
+            Ability::Update => "update",
+            Ability::Delete => "delete",
+        }
+    }
+}
+
+/// How a resource/ability pair is spelled as a permission name.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Naming {
+    /// `posts.view-any` (the default).
+    Larust,
+    /// `bezhansalleh/filament-shield`'s generated-policy keys in its v3
+    /// `snake_case` style (v4's default `ViewAny:Post` is not this), such
+    /// as `view_any_posts`: the ability, `_`,
+    /// then the resource as Shield generated it (namespaced models keep
+    /// Shield's `::`, e.g. `view_any_booking::method`). For a database a
+    /// Filament app already populated - pair it with
+    /// `larust_permissions::Storage::Spatie`.
+    FilamentShield,
+}
+
+static NAMING: Mutex<Naming> = Mutex::new(Naming::Larust);
+
+/// Selects how permission names are spelled - call once at boot, before the
+/// first check (names are cached per spelling, so switching later is safe
+/// but only affects names built afterwards).
+pub fn use_naming(naming: Naming) {
+    *NAMING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = naming;
+}
+
+fn naming() -> Naming {
+    *NAMING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn compose(resource: &str, ability: Ability, naming: Naming) -> String {
+    match naming {
+        Naming::Larust => format!("{resource}.{}", ability.slug()),
+        Naming::FilamentShield => format!("{}_{resource}", ability.shield_prefix()),
+    }
 }
 
 /// A `resource.ability` permission name, e.g. `"posts.update"` -
@@ -119,16 +179,18 @@ impl Ability {
 /// "leak a small, finite set of strings once" trick `Box::leak` is
 /// designed for) rather than reformatted - and re-leaked - on every call.
 fn interned_name(resource: &'static str, ability: Ability) -> &'static str {
-    static CACHE: OnceLock<Mutex<HashMap<(&'static str, Ability), &'static str>>> = OnceLock::new();
+    type Key = (&'static str, Ability, Naming);
+    static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
+    let naming = naming();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(existing) = cache.get(&(resource, ability)) {
+    if let Some(existing) = cache.get(&(resource, ability, naming)) {
         return existing;
     }
-    let leaked: &'static str = Box::leak(format!("{resource}.{}", ability.slug()).into_boxed_str());
-    cache.insert((resource, ability), leaked);
+    let leaked: &'static str = Box::leak(compose(resource, ability, naming).into_boxed_str());
+    cache.insert((resource, ability, naming), leaked);
     leaked
 }
 
@@ -274,6 +336,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap().keep();
         let database_url = format!("sqlite://{}/test.sqlite", dir.display());
         larust_orm::connect(&database_url).await.unwrap();
+    }
+
+    #[test]
+    fn filament_shield_naming_matches_the_generated_permissions() {
+        assert_eq!(
+            compose("posts", Ability::ViewAny, Naming::Larust),
+            "posts.view-any"
+        );
+        assert_eq!(
+            compose("blogs", Ability::ViewAny, Naming::FilamentShield),
+            "view_any_blogs"
+        );
+        assert_eq!(
+            compose("booking::method", Ability::Create, Naming::FilamentShield),
+            "create_booking::method"
+        );
+        assert_eq!(
+            compose("blogs", Ability::Delete, Naming::FilamentShield),
+            "delete_blogs"
+        );
     }
 
     #[tokio::test]

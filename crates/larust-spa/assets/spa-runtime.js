@@ -80,6 +80,84 @@
     // wire-runtime.js's own `wire:ignore`, just a plain `data-` attribute
     // since this isn't tied to the `wire:` namespace at all.
     var IGNORE_ATTR = "data-spa-ignore";
+    // Further optional sync targets, by key, for a layout whose shell
+    // differs between page families (two panels with their own topbar,
+    // logo link and colour stylesheet): an element carrying
+    // `data-spa-region="<key>"` gets the attributes and contents of the
+    // fetched page's element with the same key; one carrying
+    // `data-spa-attrs="<key>"` gets its attributes only (for `<body>`,
+    // whose contents are the whole page; or a `<link>`). The keys must
+    // match on both pages - a page whose set of keys differs is a
+    // different layout, so the swap falls back to a real navigation.
+    // Regions live outside the root and header (which replace their own
+    // contents), and should not carry `x-cloak`/`x-data` themselves: their
+    // own attributes are reset to the server's markup.
+    var REGION_ATTR = "data-spa-region";
+    var ATTRS_ATTR = "data-spa-attrs";
+
+    // Elements by key; `null` when a key repeats (a layout the sync cannot
+    // map one-to-one, so the caller falls back to a real navigation).
+    function keyedElements(doc, attr) {
+        var byKey = {};
+        var elements = doc.querySelectorAll("[" + attr + "]");
+        for (var i = 0; i < elements.length; i++) {
+            var key = elements[i].getAttribute(attr);
+            if (Object.prototype.hasOwnProperty.call(byKey, key)) return null;
+            byKey[key] = elements[i];
+        }
+        return byKey;
+    }
+
+    function sameKeys(current, fetched) {
+        if (!current || !fetched) return false;
+        var a = Object.keys(current).sort();
+        var b = Object.keys(fetched).sort();
+        return a.length === b.length && a.every(function (key, index) { return key === b[index]; });
+    }
+
+    function attributeMap(element) {
+        var map = {};
+        Array.prototype.forEach.call(element.attributes, function (attr) { map[attr.name] = attr.value; });
+        return map;
+    }
+
+    function classTokens(value) {
+        return (value || "").split(/\s+/).filter(Boolean);
+    }
+
+    // Applies the fetched element's attributes over the ones the server
+    // last rendered (`__larustSpaAttrs`), leaving anything a script added
+    // since alone: a removed server attribute is removed, a changed one is
+    // set (unchanged values are not rewritten, so an unchanged stylesheet
+    // `href` is not re-requested), and `class` is diffed by token so
+    // classes toggled at runtime (a modal's scroll lock) survive.
+    function syncAttributes(target, source) {
+        var previous = target.__larustSpaAttrs || attributeMap(target);
+        var next = attributeMap(source);
+        Object.keys(previous).forEach(function (name) {
+            if (name !== "class" && !(name in next)) target.removeAttribute(name);
+        });
+        Object.keys(next).forEach(function (name) {
+            if (name === "class") return;
+            if (previous[name] !== next[name] || target.getAttribute(name) === null) target.setAttribute(name, next[name]);
+        });
+        var oldClasses = classTokens(previous["class"]);
+        var newClasses = classTokens(next["class"]);
+        oldClasses.forEach(function (token) {
+            if (newClasses.indexOf(token) === -1) target.classList.remove(token);
+        });
+        newClasses.forEach(function (token) { target.classList.add(token); });
+        target.__larustSpaAttrs = next;
+    }
+
+    // The server markup and attributes each synced element was last filled
+    // from: a region whose fetched markup is unchanged keeps its live DOM
+    // (and Alpine state). Seeded from the initial document; if Alpine has
+    // already run, the first swap may refill a region once.
+    Array.prototype.forEach.call(document.querySelectorAll("[" + REGION_ATTR + "], [" + ATTRS_ATTR + "]"), function (element) {
+        element.__larustSpaAttrs = attributeMap(element);
+        if (element.hasAttribute(REGION_ATTR)) element.__larustSpaSource = element.innerHTML;
+    });
 
     function getRoot() {
         // Defensive, not expected in practice: the script is only ever
@@ -249,17 +327,42 @@
         var doc = new DOMParser().parseFromString(html, "text/html");
         var newRoot = doc.getElementById(SPA_ROOT_ID);
         var root = getRoot();
+        // A real navigation instead of a swap. On back/forward the URL has
+        // already moved, so re-setting `location.href` to it would not
+        // reliably load anything: reload instead (see `onPopState`).
+        function fallBack() {
+            if (pushHistory) {
+                location.href = finalUrl;
+            } else {
+                location.reload();
+            }
+        }
         if (!newRoot || !root) {
             // The final URL landed somewhere not using @spa at all (or
             // this page's own root vanished) - nothing safe to swap into;
             // fall back to a real navigation rather than guessing.
-            location.href = finalUrl;
+            fallBack();
+            return;
+        }
+        var regions = keyedElements(document, REGION_ATTR);
+        var newRegions = keyedElements(doc, REGION_ATTR);
+        var attrTargets = keyedElements(document, ATTRS_ATTR);
+        var newAttrTargets = keyedElements(doc, ATTRS_ATTR);
+        if (!sameKeys(regions, newRegions) || !sameKeys(attrTargets, newAttrTargets)) {
+            // A different layout - see REGION_ATTR's own comment above.
+            fallBack();
             return;
         }
 
         document.dispatchEvent(
             new CustomEvent("larust:spa:navigating", { detail: { url: finalUrl } })
         );
+
+        // Attributes first, so a changed stylesheet starts loading before
+        // the new content is shown.
+        Object.keys(attrTargets).forEach(function (key) {
+            syncAttributes(attrTargets[key], newAttrTargets[key]);
+        });
 
         document.title = doc.title;
         root.innerHTML = newRoot.innerHTML;
@@ -277,6 +380,16 @@
             header.innerHTML = newHeader.innerHTML;
             executeScripts(header);
         }
+
+        Object.keys(regions).forEach(function (key) {
+            var region = regions[key];
+            var fetched = newRegions[key];
+            syncAttributes(region, fetched);
+            if (region.__larustSpaSource === fetched.innerHTML) return;
+            region.__larustSpaSource = fetched.innerHTML;
+            region.innerHTML = fetched.innerHTML;
+            executeScripts(region);
+        });
 
         if (pushHistory) {
             history.pushState({ __larustSpa: true }, "", finalUrl);

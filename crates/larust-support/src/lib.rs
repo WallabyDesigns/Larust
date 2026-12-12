@@ -208,7 +208,7 @@ pub mod permission {
     pub use larust_permissions::{
         assign_role, authorize_admin, authorize_permission, create_permission, create_role,
         give_permission_to, grant_role_permission, has_permission_to, has_role, is_admin,
-        remove_role, AdminRole, PermissionName, RoleName,
+        remove_role, use_storage, AdminRole, PermissionName, RoleName, Storage,
     };
 }
 
@@ -245,8 +245,8 @@ pub mod scout {
 #[cfg(feature = "shield")]
 pub mod shield {
     pub use larust_shield::{
-        authorize_ability, can, create_resource_permissions, grant_resource_abilities, Ability,
-        ResourceName, ResourcePermission, ALL_ABILITIES,
+        authorize_ability, can, create_resource_permissions, grant_resource_abilities, use_naming,
+        Ability, Naming, ResourceName, ResourcePermission, ALL_ABILITIES,
     };
 }
 

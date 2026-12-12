@@ -573,6 +573,30 @@ elements appear. Delegation sidesteps this entirely, since every element
 is re-queried at the moment it's actually needed rather than looked up
 once and cached.
 
+**Keyed shell regions, for a layout whose shell differs between page
+families** (two admin panels with their own topbar, logo link and colour
+stylesheet, say): any element carrying `data-spa-region="<key>"` has its
+attributes and contents replaced by the fetched page's element with the
+same key; one carrying `data-spa-attrs="<key>"` has only its attributes
+replaced - for `<body>` (whose contents are the whole page) and `<link>`.
+Like the header id, these are plain attributes the runtime looks for, not
+directives. The set of keys is the layout's identity: when the current and
+fetched pages' keys differ, the swap falls back to a real navigation
+rather than half-swapping a different layout (as does a key that
+repeats on a page). A region whose fetched markup is unchanged since it
+was last filled keeps its live DOM (and any Alpine state). Attribute sync
+only touches what the server rendered last time: an attribute or class a
+script added since (a modal's scroll lock on `<body>`) is kept, `class` is
+diffed token by token, and an unchanged value is not rewritten, so a
+stylesheet `href` is only re-requested when it actually changes; attributes
+sync before the content swap, so the new stylesheet starts loading first. Conditional shell
+content needs an always-present wrapper (`<div data-spa-region="tenant-menu"
+style="display: contents;">@if(...)...@endif</div>`) so both pages carry the
+key. Regions sit outside the root and header, follow the same
+event-delegation rule as the header, and should not carry `x-cloak` or
+`x-data` themselves, since their own attributes are reset to the server's
+markup on every swap.
+
 **Client runtime (`spa-runtime.js`) behavior, in brief** - see the file's
 own header comment for the full account:
 - Intercepts same-origin `<a href>` clicks and `<form>` submits (GET and

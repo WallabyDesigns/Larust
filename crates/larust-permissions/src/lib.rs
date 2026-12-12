@@ -116,6 +116,106 @@ pub trait AdminRole: RoleName {
     fn admin() -> Self;
 }
 
+/// Where the role/permission graph is stored.
+///
+/// [`Storage::Larust`] (the default) is this crate's own five tables,
+/// created on first use. [`Storage::Spatie`] reads and writes the tables a
+/// converted Laravel app's database already has from
+/// `spatie/laravel-permission` (`roles`/`permissions` with `guard_name`,
+/// `model_has_roles`, `model_has_permissions`, `role_has_permissions`), so
+/// a port shares the live role assignments with the Laravel app instead of
+/// copying them into tables that drift. In that mode nothing is ever
+/// created: the tables are the Laravel app's, managed by its migrations.
+///
+/// Spatie's optional teams column is not supported.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Storage {
+    /// This crate's own tables (`roles`, `permissions`, `role_permissions`,
+    /// `user_roles`, `user_permissions`), created on first use.
+    Larust,
+    /// `spatie/laravel-permission`'s existing tables; never created here.
+    Spatie {
+        /// The morph type stored for users, e.g. `App\Models\User`
+        /// (or the morph-map alias the Laravel app registered).
+        model_type: &'static str,
+        /// The auth guard the roles and permissions belong to (`web`).
+        guard: &'static str,
+    },
+}
+
+static STORAGE: Mutex<Storage> = Mutex::new(Storage::Larust);
+
+/// Selects where roles and permissions are stored - call once at boot,
+/// before the first check. See [`Storage`].
+pub fn use_storage(storage: Storage) {
+    *STORAGE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = storage;
+}
+
+fn storage() -> Storage {
+    *STORAGE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The tables and columns of the current [`Storage`].
+struct Layout {
+    user_roles: &'static str,
+    user_permissions: &'static str,
+    role_permissions: &'static str,
+    /// The user-id column of `user_roles`/`user_permissions`.
+    user_column: &'static str,
+    /// Spatie's `model_type`, filtered on and written with every user row.
+    model_type: Option<&'static str>,
+    /// Spatie's `guard_name`, filtered on and written with every role and
+    /// permission row.
+    guard: Option<&'static str>,
+}
+
+fn layout() -> Layout {
+    match storage() {
+        Storage::Larust => Layout {
+            user_roles: "user_roles",
+            user_permissions: "user_permissions",
+            role_permissions: "role_permissions",
+            user_column: "user_id",
+            model_type: None,
+            guard: None,
+        },
+        Storage::Spatie { model_type, guard } => Layout {
+            user_roles: "model_has_roles",
+            user_permissions: "model_has_permissions",
+            role_permissions: "role_has_permissions",
+            user_column: "model_id",
+            model_type: Some(model_type),
+            guard: Some(guard),
+        },
+    }
+}
+
+/// Numbers placeholders in order (Postgres' `$N`), so optional filters can
+/// be appended without hand-counting.
+struct Placeholders {
+    backend: Backend,
+    next: usize,
+}
+
+impl Placeholders {
+    fn new() -> Self {
+        Self {
+            backend: larust_orm::backend(),
+            next: 0,
+        }
+    }
+
+    fn next(&mut self) -> String {
+        self.next += 1;
+        larust_orm::placeholder(self.backend, self.next)
+    }
+}
+
 /// Same lazy self-bootstrap idiom `larust-notifications`'s `ensure_table`
 /// establishes - plain `CREATE TABLE IF NOT EXISTS` statements, no
 /// migration file and no explicit startup call needed anywhere.
@@ -150,6 +250,10 @@ pub trait AdminRole: RoleName {
 /// role-independent grants) covers spatie's own "direct permission" case,
 /// for fidelity with the package this is standing in for.
 async fn ensure_tables(pool: &AnyPool) -> Result<(), AppError> {
+    // Spatie's tables belong to the Laravel app's own migrations.
+    if storage() != Storage::Larust {
+        return Ok(());
+    }
     static ENSURED_POOLS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
     let key = pool as *const AnyPool as usize;
     let cache = ENSURED_POOLS.get_or_init(|| Mutex::new(HashSet::new()));
@@ -231,54 +335,131 @@ async fn ensure_tables(pool: &AnyPool) -> Result<(), AppError> {
 /// erroring": `INSERT OR IGNORE` (SQLite), `INSERT IGNORE` (MySQL), and
 /// `INSERT ... ON CONFLICT DO NOTHING` (Postgres - no `INSERT OR IGNORE`
 /// syntax at all, and the conflict clause goes at the *end*, not as a
-/// prefix verb, unlike the other two). Every one of this crate's 5
-/// idempotent-insert call sites builds its SQL through this one function
-/// instead of duplicating the three-way branch (and, for Postgres, its own
-/// `$N` placeholder numbering - see `larust_orm::placeholder`) five times.
-fn insert_ignore_sql(table: &str, columns: &[&str]) -> String {
+/// prefix verb, unlike the other two). Every one of this crate's
+/// idempotent-insert call sites builds its SQL through this one function.
+/// `literals` are columns given SQL expressions rather than bound values
+/// (Spatie's `created_at`/`updated_at`).
+fn insert_ignore_sql(table: &str, columns: &[&str], literals: &[(&str, &str)]) -> String {
     let backend = larust_orm::backend();
-    let column_list = columns.join(", ");
-    let placeholders = (1..=columns.len())
-        .map(|n| larust_orm::placeholder(backend, n))
+    let mut placeholders = Placeholders::new();
+    let column_list = columns
+        .iter()
+        .chain(literals.iter().map(|(column, _)| column))
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = columns
+        .iter()
+        .map(|_| placeholders.next())
+        .chain(
+            literals
+                .iter()
+                .map(|(_, expression)| (*expression).to_string()),
+        )
         .collect::<Vec<_>>()
         .join(", ");
     match backend {
         Backend::Sqlite => {
-            format!("INSERT OR IGNORE INTO {table} ({column_list}) VALUES ({placeholders})")
+            format!("INSERT OR IGNORE INTO {table} ({column_list}) VALUES ({values})")
         }
         Backend::MySql => {
-            format!("INSERT IGNORE INTO {table} ({column_list}) VALUES ({placeholders})")
+            format!("INSERT IGNORE INTO {table} ({column_list}) VALUES ({values})")
         }
-        Backend::Postgres => format!(
-            "INSERT INTO {table} ({column_list}) VALUES ({placeholders}) ON CONFLICT DO NOTHING"
-        ),
+        Backend::Postgres => {
+            format!("INSERT INTO {table} ({column_list}) VALUES ({values}) ON CONFLICT DO NOTHING")
+        }
     }
 }
 
-async fn role_id(pool: &AnyPool, role: &str) -> Result<Option<i64>, AppError> {
-    let sql = format!(
-        "SELECT id FROM roles WHERE name = {}",
-        larust_orm::placeholder(larust_orm::backend(), 1)
+const TIMESTAMPS: [(&str, &str); 2] = [
+    ("created_at", "CURRENT_TIMESTAMP"),
+    ("updated_at", "CURRENT_TIMESTAMP"),
+];
+
+fn internal(source: sqlx::Error) -> AppError {
+    AppError::Internal(Box::new(source))
+}
+
+/// `SELECT id FROM {table} WHERE name = ?` (and the guard, under Spatie).
+async fn named_id(pool: &AnyPool, table: &str, name: &str) -> Result<Option<i64>, AppError> {
+    let layout = layout();
+    let mut placeholders = Placeholders::new();
+    let mut sql = format!(
+        "SELECT id FROM {table} WHERE name = {}",
+        placeholders.next()
     );
-    let row: Option<(i64,)> = sqlx::query_as(&sql)
-        .bind(role)
-        .fetch_optional(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
+    if layout.guard.is_some() {
+        sql.push_str(&format!(" AND guard_name = {}", placeholders.next()));
+    }
+    let mut query = sqlx::query_as::<_, (i64,)>(&sql).bind(name.to_string());
+    if let Some(guard) = layout.guard {
+        query = query.bind(guard);
+    }
+    let row = query.fetch_optional(pool).await.map_err(internal)?;
     Ok(row.map(|(id,)| id))
 }
 
+async fn role_id(pool: &AnyPool, role: &str) -> Result<Option<i64>, AppError> {
+    named_id(pool, "roles", role).await
+}
+
 async fn permission_id(pool: &AnyPool, permission: &str) -> Result<Option<i64>, AppError> {
-    let sql = format!(
-        "SELECT id FROM permissions WHERE name = {}",
-        larust_orm::placeholder(larust_orm::backend(), 1)
-    );
-    let row: Option<(i64,)> = sqlx::query_as(&sql)
-        .bind(permission)
-        .fetch_optional(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
-    Ok(row.map(|(id,)| id))
+    named_id(pool, "permissions", permission).await
+}
+
+/// Inserts a named role/permission row if it doesn't exist yet.
+async fn create_named(table: &str, name: &str) -> Result<(), AppError> {
+    let pool = larust_orm::pool()?;
+    ensure_tables(pool).await?;
+    let layout = layout();
+    let Some(guard) = layout.guard else {
+        sqlx::query(&insert_ignore_sql(table, &["name"], &[]))
+            .bind(name.to_string())
+            .execute(pool)
+            .await
+            .map_err(internal)?;
+        return Ok(());
+    };
+    // Spatie's unique key is (name, guard_name), but checking first keeps
+    // this idempotent on databases created without that index too. Without
+    // the index, two concurrent first calls can still both insert (check
+    // then insert is not atomic); with it, the insert-ignore covers that.
+    if named_id(pool, table, name).await?.is_some() {
+        return Ok(());
+    }
+    sqlx::query(&insert_ignore_sql(
+        table,
+        &["name", "guard_name"],
+        &TIMESTAMPS,
+    ))
+    .bind(name.to_string())
+    .bind(guard)
+    .execute(pool)
+    .await
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// Links a user to a role/permission id in `user_roles`/`user_permissions`.
+async fn link_user(
+    pool: &AnyPool,
+    table: &str,
+    id_column: &str,
+    user_id: i64,
+    id: i64,
+) -> Result<(), AppError> {
+    let layout = layout();
+    let mut columns = vec![layout.user_column, id_column];
+    if layout.model_type.is_some() {
+        columns.push("model_type");
+    }
+    let sql = insert_ignore_sql(table, &columns, &[]);
+    let mut query = sqlx::query(&sql).bind(user_id).bind(id);
+    if let Some(model_type) = layout.model_type {
+        query = query.bind(model_type);
+    }
+    query.execute(pool).await.map_err(internal)?;
+    Ok(())
 }
 
 /// Creates `role` if it doesn't already exist - idempotent (`INSERT OR
@@ -286,27 +467,13 @@ async fn permission_id(pool: &AnyPool, permission: &str) -> Result<Option<i64>, 
 /// app's own seeder would make. Typically called once, at app boot or
 /// from a seeder, for every variant of the app's `RoleName` enum.
 pub async fn create_role(role: impl RoleName) -> Result<(), AppError> {
-    let pool = larust_orm::pool()?;
-    ensure_tables(pool).await?;
-    sqlx::query(&insert_ignore_sql("roles", &["name"]))
-        .bind(role.name())
-        .execute(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
-    Ok(())
+    create_named("roles", role.name()).await
 }
 
 /// Creates `permission` if it doesn't already exist - see [`create_role`],
 /// same idempotent shape.
 pub async fn create_permission(permission: impl PermissionName) -> Result<(), AppError> {
-    let pool = larust_orm::pool()?;
-    ensure_tables(pool).await?;
-    sqlx::query(&insert_ignore_sql("permissions", &["name"]))
-        .bind(permission.name())
-        .execute(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
-    Ok(())
+    create_named("permissions", permission.name()).await
 }
 
 /// Grants `role` the ability to do `permission` - every user later
@@ -330,14 +497,15 @@ pub async fn grant_role_permission(
     };
 
     sqlx::query(&insert_ignore_sql(
-        "role_permissions",
+        layout().role_permissions,
         &["role_id", "permission_id"],
+        &[],
     ))
     .bind(role_id)
     .bind(permission_id)
     .execute(pool)
     .await
-    .map_err(|source| AppError::Internal(Box::new(source)))?;
+    .map_err(internal)?;
     Ok(())
 }
 
@@ -354,14 +522,14 @@ pub async fn assign_role<U: Authenticatable>(
     let Some(role_id) = role_id(pool, role.name()).await? else {
         return Err(AppError::NotFound);
     };
-
-    sqlx::query(&insert_ignore_sql("user_roles", &["user_id", "role_id"]))
-        .bind(user.auth_id())
-        .bind(role_id)
-        .execute(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
-    Ok(())
+    link_user(
+        pool,
+        layout().user_roles,
+        "role_id",
+        user.auth_id(),
+        role_id,
+    )
+    .await
 }
 
 /// Removes `role` from `user`, if they had it - a legal no-op if they
@@ -380,18 +548,23 @@ pub async fn remove_role<U: Authenticatable>(
         return Err(AppError::NotFound);
     };
 
-    let backend = larust_orm::backend();
-    let delete_sql = format!(
-        "DELETE FROM user_roles WHERE user_id = {} AND role_id = {}",
-        larust_orm::placeholder(backend, 1),
-        larust_orm::placeholder(backend, 2),
+    let layout = layout();
+    let mut placeholders = Placeholders::new();
+    let mut delete_sql = format!(
+        "DELETE FROM {} WHERE {} = {} AND role_id = {}",
+        layout.user_roles,
+        layout.user_column,
+        placeholders.next(),
+        placeholders.next(),
     );
-    sqlx::query(&delete_sql)
-        .bind(user.auth_id())
-        .bind(role_id)
-        .execute(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
+    if layout.model_type.is_some() {
+        delete_sql.push_str(&format!(" AND model_type = {}", placeholders.next()));
+    }
+    let mut query = sqlx::query(&delete_sql).bind(user.auth_id()).bind(role_id);
+    if let Some(model_type) = layout.model_type {
+        query = query.bind(model_type);
+    }
+    query.execute(pool).await.map_err(internal)?;
     Ok(())
 }
 
@@ -403,29 +576,79 @@ pub async fn has_role<U: Authenticatable>(user: &U, role: impl RoleName) -> Resu
     let pool = larust_orm::pool()?;
     ensure_tables(pool).await?;
 
+    let layout = layout();
+    let mut placeholders = Placeholders::new();
+    let (user_filter, binds) = user_filter(&layout, "ur", &mut placeholders, user.auth_id());
+    let name = placeholders.next();
+    let guard_filter = layout
+        .guard
+        .map(|_| format!(" AND r.guard_name = {}", placeholders.next()))
+        .unwrap_or_default();
     // `(i64,)`, not `(bool,)`: `SELECT EXISTS(...)` returns a 0/1 integer
     // on both backends, and sqlx's `Any` driver - unlike the concrete
     // `Sqlite`/`MySql` types - doesn't coerce an integer column into
     // `bool` (confirmed empirically: decoding straight into `bool` here
     // fails with "Rust type `bool` is not compatible with SQL type
     // `BIGINT`" through `Any`), so the `!= 0` conversion is done by hand.
-    let backend = larust_orm::backend();
     let sql = format!(
         "SELECT EXISTS(\
-            SELECT 1 FROM user_roles ur \
+            SELECT 1 FROM {} ur \
             JOIN roles r ON r.id = ur.role_id \
-            WHERE ur.user_id = {} AND r.name = {}\
+            WHERE {user_filter} AND r.name = {name}{guard_filter}\
          )",
-        larust_orm::placeholder(backend, 1),
-        larust_orm::placeholder(backend, 2),
+        layout.user_roles,
     );
-    let (exists,): (i64,) = sqlx::query_as(&sql)
-        .bind(user.auth_id())
-        .bind(role.name())
-        .fetch_one(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
+    let mut query = sqlx::query_as::<_, (i64,)>(&sql);
+    query = binds.bind(query);
+    query = query.bind(role.name());
+    if let Some(guard) = layout.guard {
+        query = query.bind(guard);
+    }
+    let (exists,) = query.fetch_one(pool).await.map_err(internal)?;
     Ok(exists != 0)
+}
+
+/// The values bound by [`user_filter`]'s clause, in order.
+struct UserBinds {
+    user_id: i64,
+    model_type: Option<&'static str>,
+}
+
+impl UserBinds {
+    fn bind<'q, O>(
+        &self,
+        query: sqlx::query::QueryAs<'q, sqlx::Any, O, sqlx::any::AnyArguments<'q>>,
+    ) -> sqlx::query::QueryAs<'q, sqlx::Any, O, sqlx::any::AnyArguments<'q>> {
+        let query = query.bind(self.user_id);
+        match self.model_type {
+            Some(model_type) => query.bind(model_type),
+            None => query,
+        }
+    }
+}
+
+/// `{alias}.user_id = ?` - plus Spatie's `model_type`, so another model's
+/// rows with the same id never count as the user's.
+fn user_filter(
+    layout: &Layout,
+    alias: &str,
+    placeholders: &mut Placeholders,
+    user_id: i64,
+) -> (String, UserBinds) {
+    let mut clause = format!("{alias}.{} = {}", layout.user_column, placeholders.next());
+    if layout.model_type.is_some() {
+        clause.push_str(&format!(
+            " AND {alias}.model_type = {}",
+            placeholders.next()
+        ));
+    }
+    (
+        clause,
+        UserBinds {
+            user_id,
+            model_type: layout.model_type,
+        },
+    )
 }
 
 /// Grants `permission` to `user` directly, bypassing roles entirely -
@@ -441,17 +664,14 @@ pub async fn give_permission_to<U: Authenticatable>(
     let Some(permission_id) = permission_id(pool, permission.name()).await? else {
         return Err(AppError::NotFound);
     };
-
-    sqlx::query(&insert_ignore_sql(
-        "user_permissions",
-        &["user_id", "permission_id"],
-    ))
-    .bind(user.auth_id())
-    .bind(permission_id)
-    .execute(pool)
+    link_user(
+        pool,
+        layout().user_permissions,
+        "permission_id",
+        user.auth_id(),
+        permission_id,
+    )
     .await
-    .map_err(|source| AppError::Internal(Box::new(source)))?;
-    Ok(())
 }
 
 /// `true` if `user` has `permission` - granted directly via
@@ -466,32 +686,47 @@ pub async fn has_permission_to<U: Authenticatable>(
     let pool = larust_orm::pool()?;
     ensure_tables(pool).await?;
 
+    let layout = layout();
+    let mut placeholders = Placeholders::new();
+    let (direct_user, direct_binds) = user_filter(&layout, "up", &mut placeholders, user.auth_id());
+    let direct_name = placeholders.next();
+    let direct_guard = layout
+        .guard
+        .map(|_| format!(" AND p.guard_name = {}", placeholders.next()))
+        .unwrap_or_default();
+    let (role_user, role_binds) = user_filter(&layout, "ur", &mut placeholders, user.auth_id());
+    let role_name = placeholders.next();
+    let role_guard = layout
+        .guard
+        .map(|_| format!(" AND p.guard_name = {}", placeholders.next()))
+        .unwrap_or_default();
     // `(i64,)`, not `(bool,)` - see `has_role`'s own comment on why.
-    let backend = larust_orm::backend();
     let sql = format!(
         "SELECT EXISTS(\
-            SELECT 1 FROM user_permissions up \
+            SELECT 1 FROM {user_permissions} up \
             JOIN permissions p ON p.id = up.permission_id \
-            WHERE up.user_id = {} AND p.name = {}\
+            WHERE {direct_user} AND p.name = {direct_name}{direct_guard}\
          ) OR EXISTS(\
-            SELECT 1 FROM user_roles ur \
-            JOIN role_permissions rp ON rp.role_id = ur.role_id \
+            SELECT 1 FROM {user_roles} ur \
+            JOIN {role_permissions} rp ON rp.role_id = ur.role_id \
             JOIN permissions p ON p.id = rp.permission_id \
-            WHERE ur.user_id = {} AND p.name = {}\
+            WHERE {role_user} AND p.name = {role_name}{role_guard}\
          )",
-        larust_orm::placeholder(backend, 1),
-        larust_orm::placeholder(backend, 2),
-        larust_orm::placeholder(backend, 3),
-        larust_orm::placeholder(backend, 4),
+        user_permissions = layout.user_permissions,
+        user_roles = layout.user_roles,
+        role_permissions = layout.role_permissions,
     );
-    let (exists,): (i64,) = sqlx::query_as(&sql)
-        .bind(user.auth_id())
-        .bind(permission.name())
-        .bind(user.auth_id())
-        .bind(permission.name())
-        .fetch_one(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
+    let mut query = direct_binds
+        .bind(sqlx::query_as::<_, (i64,)>(&sql))
+        .bind(permission.name());
+    if let Some(guard) = layout.guard {
+        query = query.bind(guard);
+    }
+    query = role_binds.bind(query).bind(permission.name());
+    if let Some(guard) = layout.guard {
+        query = query.bind(guard);
+    }
+    let (exists,) = query.fetch_one(pool).await.map_err(internal)?;
     Ok(exists != 0)
 }
 
@@ -697,5 +932,123 @@ mod tests {
             Err(other) => panic!("expected AppError::Http{{FORBIDDEN, ..}}, got {other:?}"),
             Ok(()) => panic!("expected AppError::Http{{FORBIDDEN, ..}}, got Ok(())"),
         }
+
+        spatie_storage_shares_a_laravel_apps_tables().await;
+    }
+
+    /// Spatie's schema, as `spatie/laravel-permission`'s migration creates it.
+    const SPATIE_SCHEMA: [&str; 5] = [
+        "CREATE TABLE spatie_roles (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, guard_name TEXT NOT NULL, created_at TEXT, updated_at TEXT, UNIQUE (name, guard_name))",
+        "CREATE TABLE spatie_permissions (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, guard_name TEXT NOT NULL, created_at TEXT, updated_at TEXT, UNIQUE (name, guard_name))",
+        "CREATE TABLE model_has_roles (role_id INTEGER NOT NULL, model_type TEXT NOT NULL, model_id INTEGER NOT NULL, PRIMARY KEY (role_id, model_id, model_type))",
+        "CREATE TABLE model_has_permissions (permission_id INTEGER NOT NULL, model_type TEXT NOT NULL, model_id INTEGER NOT NULL, PRIMARY KEY (permission_id, model_id, model_type))",
+        "CREATE TABLE role_has_permissions (permission_id INTEGER NOT NULL, role_id INTEGER NOT NULL, PRIMARY KEY (permission_id, role_id))",
+    ];
+
+    async fn table_names(pool: &AnyPool) -> Vec<String> {
+        sqlx::query_as::<_, (String,)>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(name,)| name)
+        .collect()
+    }
+
+    /// The Larust scenario above already created `roles`/`permissions` in
+    /// this crate's own shape; Spatie's are swapped in under those names.
+    /// Switches the process-wide [`Storage`], so it runs inside the crate's
+    /// single test function rather than as a test of its own (a parallel
+    /// test would see Spatie mode).
+    async fn spatie_storage_shares_a_laravel_apps_tables() {
+        let pool = larust_orm::pool().unwrap();
+        for statement in SPATIE_SCHEMA {
+            sqlx::query(statement).execute(pool).await.unwrap();
+        }
+        for statement in [
+            "ALTER TABLE roles RENAME TO larust_roles",
+            "ALTER TABLE permissions RENAME TO larust_permissions",
+            "ALTER TABLE spatie_roles RENAME TO roles",
+            "ALTER TABLE spatie_permissions RENAME TO permissions",
+        ] {
+            sqlx::query(statement).execute(pool).await.unwrap();
+        }
+        use_storage(Storage::Spatie {
+            model_type: "App\\Models\\User",
+            guard: "web",
+        });
+        let tables_before = table_names(pool).await;
+
+        create_role(Role::Editor).await.unwrap();
+        create_role(Role::Editor).await.unwrap();
+        create_permission(Permission::EditPosts).await.unwrap();
+        create_permission(Permission::DeleteUsers).await.unwrap();
+        grant_role_permission(Role::Editor, Permission::EditPosts)
+            .await
+            .unwrap();
+
+        let erin = TestUser { id: 10 };
+        assign_role(&erin, Role::Editor).await.unwrap();
+        assert!(has_role(&erin, Role::Editor).await.unwrap());
+        assert!(has_permission_to(&erin, Permission::EditPosts)
+            .await
+            .unwrap());
+        assert!(!has_permission_to(&erin, Permission::DeleteUsers)
+            .await
+            .unwrap());
+
+        give_permission_to(&erin, Permission::DeleteUsers)
+            .await
+            .unwrap();
+        assert!(has_permission_to(&erin, Permission::DeleteUsers)
+            .await
+            .unwrap());
+
+        // Rows are written the way Laravel reads them.
+        let (model_type, guard): (String, String) = sqlx::query_as(
+            "SELECT mhr.model_type, r.guard_name FROM model_has_roles mhr JOIN roles r ON r.id = mhr.role_id WHERE mhr.model_id = 10",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (model_type.as_str(), guard.as_str()),
+            ("App\\Models\\User", "web")
+        );
+
+        // Another model with the same id, and another guard's same-named
+        // permission, are not this user's.
+        let frank = TestUser { id: 11 };
+        sqlx::query("INSERT INTO model_has_roles (role_id, model_type, model_id) SELECT id, 'App\\Models\\Team', 11 FROM roles WHERE name = 'editor'")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(!has_role(&frank, Role::Editor).await.unwrap());
+        assert!(!has_permission_to(&frank, Permission::EditPosts)
+            .await
+            .unwrap());
+        sqlx::query("INSERT INTO permissions (name, guard_name) VALUES ('edit-posts', 'api')")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO model_has_permissions (permission_id, model_type, model_id) SELECT id, 'App\\Models\\User', 11 FROM permissions WHERE guard_name = 'api'")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(!has_permission_to(&frank, Permission::EditPosts)
+            .await
+            .unwrap());
+
+        remove_role(&erin, Role::Editor).await.unwrap();
+        assert!(!has_role(&erin, Role::Editor).await.unwrap());
+        assert!(!has_permission_to(&erin, Permission::EditPosts)
+            .await
+            .unwrap());
+
+        // Spatie mode never creates a table.
+        assert_eq!(table_names(pool).await, tables_before);
+        use_storage(Storage::Larust);
     }
 }
