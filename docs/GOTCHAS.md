@@ -1725,7 +1725,7 @@ un-select `mysql`/`postgres`, confirmed by the exact warning above.
 
 **Fix:** for a dependency you need genuine per-member feature *exclusion*
 on (not just additions), don't use `{ workspace = true }` for that specific
-line - pin the version directly instead (`sqlx = { version = "0.8",
+line - pin the version directly instead (`sqlx = { version = "0.9.1",
 default-features = false, features = [...] }`), at the cost of that one
 dependency's version no longer being centrally managed for that crate. See
 `larust-orm/Cargo.toml`'s own `sqlx` line and its comment for the full

@@ -109,7 +109,7 @@ async fn authenticate(headers: &HeaderMap) -> Result<i64, AppError> {
         "SELECT user_id, token_hash, expires_at FROM personal_access_tokens WHERE id = {}",
         larust_orm::placeholder(backend, 1)
     );
-    let row: Option<(i64, String, Option<i64>)> = sqlx::query_as(&select_sql)
+    let row: Option<(i64, String, Option<i64>)> = sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -133,7 +133,7 @@ async fn authenticate(headers: &HeaderMap) -> Result<i64, AppError> {
         larust_orm::placeholder(backend, 1),
         larust_orm::placeholder(backend, 2),
     );
-    if let Err(error) = sqlx::query(&update_sql)
+    if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(update_sql))
         .bind(now_unix_secs())
         .bind(id)
         .execute(pool)
@@ -314,7 +314,7 @@ pub async fn create_token(
                 larust_orm::placeholder(backend, 4),
                 larust_orm::placeholder(backend, 5),
             );
-            sqlx::query(&insert_sql)
+            sqlx::query(sqlx::AssertSqlSafe(insert_sql))
                 .bind(user.auth_id())
                 .bind(name)
                 .bind(&token_hash)
@@ -374,7 +374,7 @@ pub async fn revoke_token(id: i64) -> Result<(), AppError> {
         "DELETE FROM personal_access_tokens WHERE id = {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .execute(pool)
         .await
@@ -392,7 +392,7 @@ pub async fn revoke_all_tokens_for(user: &impl Authenticatable) -> Result<(), Ap
         "DELETE FROM personal_access_tokens WHERE user_id = {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(user.auth_id())
         .execute(pool)
         .await

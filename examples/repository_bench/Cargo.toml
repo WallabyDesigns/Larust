@@ -7,7 +7,7 @@ publish = false
 [dependencies]
 larust-support = { workspace = true }
 larust-mssql = { workspace = true }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "mysql", "postgres", "any", "derive"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "mysql", "postgres", "any", "derive"] }
 tokio = { workspace = true }
 futures-util = "0.3"
 tempfile = { workspace = true }

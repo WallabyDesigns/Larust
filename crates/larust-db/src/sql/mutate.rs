@@ -96,7 +96,7 @@ pub async fn insert_row(
     let sql = format!("INSERT INTO \"{table}\" ({column_list}) VALUES ({placeholders})");
 
     let pool = larust_orm::pool()?;
-    let mut query = sqlx::query(&sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for (name, value) in &present {
         query = bind_any(query, json_to_any_value(value, column_kind(columns, name)));
     }
@@ -147,7 +147,7 @@ pub async fn update_row(
     let sql = format!("UPDATE \"{table}\" SET {set_clause} WHERE {where_clause}");
 
     let pool = larust_orm::pool()?;
-    let mut query = sqlx::query(&sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for (name, value) in &settable {
         query = bind_any(query, json_to_any_value(value, column_kind(columns, name)));
     }
@@ -179,7 +179,7 @@ pub async fn delete_row(
     let sql = format!("DELETE FROM \"{table}\" WHERE {where_clause}");
 
     let pool = larust_orm::pool()?;
-    let mut query = sqlx::query(&sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for (name, value) in pk {
         query = bind_any(query, json_to_any_value(value, column_kind(columns, name)));
     }
@@ -211,7 +211,7 @@ pub async fn fetch_row(
     let sql = format!("SELECT * FROM \"{table}\" WHERE {where_clause}");
 
     let pool = larust_orm::pool()?;
-    let mut query = sqlx::query(&sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for (name, value) in pk {
         query = bind_any(query, json_to_any_value(value, column_kind(columns, name)));
     }
@@ -227,7 +227,10 @@ pub async fn fetch_row(
 /// rather than needing to sniff the statement's kind from its text first.
 pub async fn run_raw(sql: &str) -> Result<Vec<Json>, AppError> {
     let pool = larust_orm::pool()?;
-    let rows = sqlx::query(sql).fetch_all(pool).await.map_err(internal)?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_all(pool)
+        .await
+        .map_err(internal)?;
     Ok(rows.iter().map(row_to_json).collect())
 }
 
@@ -243,7 +246,10 @@ pub async fn run_raw(sql: &str) -> Result<Vec<Json>, AppError> {
 /// unrestricted security posture as [`run_raw`].
 pub async fn run_script(sql: &str) -> Result<(), AppError> {
     let pool = larust_orm::pool()?;
-    sqlx::raw_sql(sql).execute(pool).await.map_err(internal)?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await
+        .map_err(internal)?;
     Ok(())
 }
 

@@ -1,15 +1,9 @@
-# `GET /posts` comparison: Larust vs. Laravel Rust
+# Historical posts comparison
 
-Backs the "Benchmark: Larust vs. Laravel Rust" section of the top-level
-[`README.md`](../../README.md). An early `GET /posts` comparison briefly
-favored Laravel Rust; that result used a now-deleted throwaway harness and
-can't be re-verified, so the main README no longer reports it. Chasing
-*why* it happened, though, found and fixed a real, severe bug unrelated to
-that number - see [`docs/GOTCHAS.md`](../../docs/GOTCHAS.md) and
-`demo/config/app.rs`'s own comment for the fix. This directory holds the
-lean, apples-to-apples re-test built after that fix, isolating just the
-database read with no session/CSRF/cache middleware on either side - see
-Results below.
+**The original read throughput is withdrawn.** The demo route can return
+HTTP 429 after 60 requests. The original data lacks the status counts needed
+to determine how many responses contained posts. Use the [matched API
+benchmark](matched/README.md) for the current results and runner.
 
 ## What was found
 
@@ -20,8 +14,8 @@ directly in `larust-live`'s own `state.rs`: "Every full-page GET through
 an `@wire(...)` mount point creates a brand-new entry... not a bug." That
 write goes through the same single-writer-connection SQLite pool the
 app's own data lives in (`larust_orm::pool()` caps SQLite at 1 writer
-connection, specifically to avoid a worse failure mode - see the main
-README's `POST /posts` caveat). Measured directly on `demo`'s real
+connection, specifically to avoid a worse failure mode - see the
+matched benchmark's write results). Measured directly on `demo`'s real
 `/posts` page:
 
 | Session driver | Journal mode | req/s |
@@ -104,29 +98,12 @@ python ../benchmarks/posts-list-comparison/seed_posts.py database/database.sqlit
 oha -z 15s -c 50 --no-tui http://127.0.0.1:8000/api/posts
 ```
 
-## Results
+## Historical request counts
 
-Same machine, same 101-row dataset, `oha -z 15s -c 50`, back-to-back, no
-session/CSRF/cache middleware on either route (confirmed via SQL tracing
-- each side's log shows exactly one query per request: `SELECT * FROM
-posts`, nothing else):
+These are the original tool outputs, retained for context. The response
+status counts and successful read throughput could not be recovered.
 
-| Framework | Run 1 | Run 2 | Avg |
-|---|---|---|---|
-| **Larust** | 80,247 req/s | 81,504 req/s | **~80,875** |
-| Laravel Rust | 3,005 req/s | 3,046 req/s | **~3,025** |
-
-**Read this carefully before drawing conclusions:**
-
-- This is a narrow, fully-verified result (a bare database read, no
-  session/CSRF/cache middleware on either side) - not a replacement for a
-  full-app `GET /posts` benchmark, which would need its own matched
-  methodology on both sides to mean anything. The early comparison that
-  prompted this investigation used a now-deleted throwaway harness and
-  can't be re-verified, so there's nothing to directly confirm or refute
-  it against.
-- Single machine, two 15-second runs per side, no process isolation -
-  directional, not a rigorous statistical benchmark, same caveat the main
-  README's own benchmark carries.
-- Laravel Rust is a very recent public release; Larust has had
-  substantially more tuning. Not a maturity-matched comparison.
+| Framework | Run 1 | Run 2 | Average |
+|---|---:|---:|---:|
+| Larust | 80,247 req/s | 81,504 req/s | ~80,875 req/s |
+| Laravel Rust | 3,005 req/s | 3,046 req/s | ~3,025 req/s |

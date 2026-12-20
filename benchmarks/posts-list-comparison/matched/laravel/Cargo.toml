@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+name = "bench-laravel"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+incremental = false
+
+[dependencies]
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+laravel-rust = {version = "=0.2.0", default-features = false, features = ["database-sqlite"]}
+larust-core = {path = "../../../../crates/larust-core", optional = true}
+larust-orm = {path = "../../../../crates/larust-orm", optional = true}
+
+[features]
+head-to-head = ["dep:larust-core", "dep:larust-orm"]
+servers = ["laravel-rust/database-mysql", "laravel-rust/database-postgres"]

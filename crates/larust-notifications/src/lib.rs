@@ -229,7 +229,7 @@ pub async fn notify<U: Authenticatable, N: Notification>(
         larust_orm::placeholder(backend, 3),
         larust_orm::placeholder(backend, 4),
     );
-    sqlx::query(&insert_sql)
+    sqlx::query(sqlx::AssertSqlSafe(insert_sql))
         .bind(notifiable.auth_id())
         .bind(N::NOTIFICATION_TYPE)
         .bind(data)
@@ -400,12 +400,13 @@ pub async fn notifications_for<U: Authenticatable>(
         larust_orm::placeholder(backend, 1),
         larust_orm::placeholder(backend, 2),
     );
-    let rows: Vec<(i64, String, String, Option<i64>, i64)> = sqlx::query_as(&select_sql)
-        .bind(notifiable.auth_id())
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
+    let rows: Vec<(i64, String, String, Option<i64>, i64)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
+            .bind(notifiable.auth_id())
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+            .map_err(|source| AppError::Internal(Box::new(source)))?;
 
     rows.into_iter()
         .map(|(id, notification_type, data, read_at, created_at)| {
@@ -431,7 +432,7 @@ pub async fn unread_count<U: Authenticatable>(notifiable: &U) -> Result<i64, App
         "SELECT COUNT(*) FROM notifications WHERE notifiable_id = {} AND read_at IS NULL",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    let (count,): (i64,) = sqlx::query_as(&select_sql)
+    let (count,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
         .bind(notifiable.auth_id())
         .fetch_one(pool)
         .await
@@ -470,7 +471,7 @@ pub async fn mark_as_read<U: Authenticatable>(
         "SELECT notifiable_id FROM notifications WHERE id = {}",
         larust_orm::placeholder(backend, 1)
     );
-    let owner: Option<(i64,)> = sqlx::query_as(&select_owner_sql)
+    let owner: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(select_owner_sql))
         .bind(notification_id)
         .fetch_optional(pool)
         .await
@@ -486,7 +487,7 @@ pub async fn mark_as_read<U: Authenticatable>(
         larust_orm::placeholder(backend, 1),
         larust_orm::placeholder(backend, 2),
     );
-    sqlx::query(&update_sql)
+    sqlx::query(sqlx::AssertSqlSafe(update_sql))
         .bind(now_unix_secs())
         .bind(notification_id)
         .execute(pool)
@@ -510,7 +511,7 @@ pub async fn mark_all_as_read<U: Authenticatable>(notifiable: &U) -> Result<(), 
         larust_orm::placeholder(backend, 1),
         larust_orm::placeholder(backend, 2),
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(now_unix_secs())
         .bind(notifiable.auth_id())
         .execute(pool)
@@ -535,7 +536,7 @@ pub async fn delete_notification<U: Authenticatable>(
         "SELECT notifiable_id FROM notifications WHERE id = {}",
         larust_orm::placeholder(backend, 1)
     );
-    let owner: Option<(i64,)> = sqlx::query_as(&select_owner_sql)
+    let owner: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(select_owner_sql))
         .bind(notification_id)
         .fetch_optional(pool)
         .await
@@ -550,7 +551,7 @@ pub async fn delete_notification<U: Authenticatable>(
         "DELETE FROM notifications WHERE id = {}",
         larust_orm::placeholder(backend, 1)
     );
-    sqlx::query(&delete_sql)
+    sqlx::query(sqlx::AssertSqlSafe(delete_sql))
         .bind(notification_id)
         .execute(pool)
         .await
@@ -568,7 +569,7 @@ pub async fn clear_notifications<U: Authenticatable>(notifiable: &U) -> Result<(
         "DELETE FROM notifications WHERE notifiable_id = {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(notifiable.auth_id())
         .execute(pool)
         .await

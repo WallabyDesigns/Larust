@@ -107,7 +107,7 @@ pub fn expand(input: &DeriveInput, pk_ident: &syn::Ident) -> syn::Result<TokenSt
                     ::larust_support::orm::placeholder(::larust_support::orm::backend(), 1),
                     related_soft_delete_filter,
                 );
-                ::larust_support::orm::sqlx::query_as::<_, #related>(&sql)
+                ::larust_support::orm::sqlx::query_as::<_, #related>(::larust_support::orm::sqlx::AssertSqlSafe(sql))
                     .bind(self.#pk_ident)
                     .fetch_all(::larust_support::orm::read_pool()?)
                     .await
@@ -151,7 +151,7 @@ pub fn expand(input: &DeriveInput, pk_ident: &syn::Ident) -> syn::Result<TokenSt
                         ::larust_support::orm::placeholder(backend, 2),
                     ),
                 };
-                ::larust_support::orm::sqlx::query(&sql)
+                ::larust_support::orm::sqlx::query(::larust_support::orm::sqlx::AssertSqlSafe(sql))
                     .bind(self.#pk_ident)
                     .bind(related_id)
                     .execute(::larust_support::orm::pool()?)
@@ -173,7 +173,7 @@ pub fn expand(input: &DeriveInput, pk_ident: &syn::Ident) -> syn::Result<TokenSt
                     #related_pivot_key,
                     ::larust_support::orm::placeholder(backend, 2),
                 );
-                ::larust_support::orm::sqlx::query(&sql)
+                ::larust_support::orm::sqlx::query(::larust_support::orm::sqlx::AssertSqlSafe(sql))
                     .bind(self.#pk_ident)
                     .bind(related_id)
                     .execute(::larust_support::orm::pool()?)
@@ -204,7 +204,7 @@ pub fn expand(input: &DeriveInput, pk_ident: &syn::Ident) -> syn::Result<TokenSt
                     #through, #foreign_key,
                     ::larust_support::orm::placeholder(backend, 1),
                 );
-                ::larust_support::orm::sqlx::query(&delete_sql)
+                ::larust_support::orm::sqlx::query(::larust_support::orm::sqlx::AssertSqlSafe(delete_sql))
                     .bind(self.#pk_ident)
                     .execute(&mut *tx)
                     .await
@@ -217,7 +217,7 @@ pub fn expand(input: &DeriveInput, pk_ident: &syn::Ident) -> syn::Result<TokenSt
                     ::larust_support::orm::placeholder(backend, 2),
                 );
                 for related_id in related_ids {
-                    ::larust_support::orm::sqlx::query(&insert_sql)
+                    ::larust_support::orm::sqlx::query(::larust_support::orm::sqlx::AssertSqlSafe(insert_sql.as_str()))
                         .bind(self.#pk_ident)
                         .bind(related_id)
                         .execute(&mut *tx)

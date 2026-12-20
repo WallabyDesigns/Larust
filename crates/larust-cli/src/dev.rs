@@ -1122,6 +1122,26 @@ pub(crate) fn build(app_root: &Path, release: bool) -> Result<Option<PathBuf>> {
 const BUILD_LOCK_RETRY_ATTEMPTS: u32 = 5;
 const BUILD_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(400);
 
+// Only affect the child Cargo process. The bundled SQLite build script
+// watches LIBSQLITE3_FLAGS and rebuilds when the setting changes.
+fn sqlite_release_flags(setting: Option<&str>, existing: &str) -> Result<Option<String>> {
+    match setting {
+        None | Some("true") => Ok(None),
+        Some("false") => {
+            anyhow::ensure!(
+                !existing.contains("SQLITE_DEFAULT_MEMSTATUS"),
+                "set only one of XR_SQLITE_MEMSTATUS and LIBSQLITE3_FLAGS for SQLite memory accounting"
+            );
+            Ok(Some(
+                format!("{existing} SQLITE_DEFAULT_MEMSTATUS=0")
+                    .trim()
+                    .to_owned(),
+            ))
+        }
+        _ => anyhow::bail!("XR_SQLITE_MEMSTATUS must be true or false"),
+    }
+}
+
 fn build_once(app_root: &Path, release: bool) -> Result<Option<PathBuf>> {
     let mut args = vec![
         "build",
@@ -1136,10 +1156,21 @@ fn build_once(app_root: &Path, release: bool) -> Result<Option<PathBuf>> {
         // characters instead of clean text.
         "--color=always",
     ];
+    let mut command = Command::new("cargo");
     if release {
         args.push("--release");
+        let setting = std::env::var("XR_SQLITE_MEMSTATUS").ok();
+        if let Some(flags) = sqlite_release_flags(
+            setting.as_deref(),
+            &std::env::var("LIBSQLITE3_FLAGS").unwrap_or_default(),
+        )? {
+            status_err!(
+                "xr: disabling bundled SQLite memory statistics and heap limits for this release"
+            );
+            command.env("LIBSQLITE3_FLAGS", flags);
+        }
     }
-    let mut child = Command::new("cargo")
+    let mut child = command
         .args(&args)
         .current_dir(app_root)
         .stdout(Stdio::piped())
@@ -1375,6 +1406,20 @@ fn is_asset_only(app_root: &Path, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_memory_accounting_requires_explicit_opt_out() {
+        assert_eq!(sqlite_release_flags(None, "SQLITE_OTHER").unwrap(), None);
+        assert_eq!(sqlite_release_flags(Some("true"), "").unwrap(), None);
+        assert_eq!(
+            sqlite_release_flags(Some("false"), "SQLITE_OTHER")
+                .unwrap()
+                .as_deref(),
+            Some("SQLITE_OTHER SQLITE_DEFAULT_MEMSTATUS=0")
+        );
+        assert!(sqlite_release_flags(Some("false"), "-DSQLITE_DEFAULT_MEMSTATUS=1").is_err());
+        assert!(sqlite_release_flags(Some("typo"), "").is_err());
+    }
 
     #[test]
     fn starting_generation_is_zero_with_no_prior_dev_slots_on_disk() {

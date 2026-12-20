@@ -23,7 +23,7 @@ tower-sessions = { workspace = true }
 async-trait = { workspace = true }
 # Not `workspace = true` for the same reason `larust-orm/Cargo.toml`
 # isn't - see that crate's own comment.
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "any", "derive"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "any", "derive"] }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

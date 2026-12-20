@@ -5,23 +5,47 @@ use std::future::Future;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
-/// EXPERIMENTAL (benchmark prototype, not yet reviewed or decided on as a
-/// permanent default) - a concretely-typed `SqlitePool`, built alongside
-/// the normal `Any`-based read pool above when this build only compiles in
-/// the `sqlite` backend. [`QueryBuilder::get`]'s fast-path variant (see
-/// `query_builder.rs`) uses this directly, skipping `sqlx::Any`'s dynamic
-/// dispatch entirely - measured at ~8% faster for the same query in
-/// isolation (see the `any-vs-concrete` scratchpad microbenchmark this was
-/// built to test against). Gated on `feature = "sqlite"` alone, not on
-/// `mysql`/`postgres` being absent: duplicating a second pool against the
-/// same file is a one-time startup cost, acceptable for this prototype,
-/// not something a MySQL/Postgres-only build pays for at all since the
-/// `sqlx::sqlite` module (and this pool) don't exist in that build.
+/// Open connections only when a model list uses native SQLite rows.
 #[cfg(feature = "sqlite")]
 static SQLITE_FAST_POOL: OnceLock<sqlx::SqlitePool> = OnceLock::new();
 
 #[cfg(feature = "sqlite")]
+struct SqliteWorkerOptions {
+    path: std::path::PathBuf,
+    readers: usize,
+    pool: tokio::sync::OnceCell<Option<crate::sqlite_reads::SqliteReadPool>>,
+}
+
+#[cfg(feature = "sqlite")]
+static SQLITE_WORKERS: OnceLock<SqliteWorkerOptions> = OnceLock::new();
+
+#[cfg(feature = "sqlite")]
+pub(crate) async fn sqlite_read_workers() -> Option<&'static crate::sqlite_reads::SqliteReadPool> {
+    if POOL_OVERRIDE.try_with(|_| ()).is_ok() {
+        return None;
+    }
+    let options = SQLITE_WORKERS.get()?;
+    options
+        .pool
+        .get_or_init(|| async {
+            match crate::sqlite_reads::SqliteReadPool::open(&options.path, options.readers).await {
+                Ok(pool) => Some(pool),
+                Err(error) => {
+                    tracing::warn!(%error, "using the SQLx SQLite reader pool");
+                    None
+                }
+            }
+        })
+        .await
+        .as_ref()
+}
+
+#[cfg(feature = "sqlite")]
 pub(crate) fn sqlite_fast_pool() -> Option<&'static sqlx::SqlitePool> {
+    // Never escape a test transaction or application-scoped pool.
+    if POOL_OVERRIDE.try_with(|_| ()).is_ok() {
+        return None;
+    }
     SQLITE_FAST_POOL.get()
 }
 
@@ -31,14 +55,20 @@ static POOL: OnceLock<AnyPool> = OnceLock::new();
 static READ_POOL: OnceLock<AnyPool> = OnceLock::new();
 static BACKEND: OnceLock<Backend> = OnceLock::new();
 
-/// How many concurrent SQLite reader connections [`read_pool`] hands out.
-/// Hardcoded, not config-driven - the writer's own `max_connections`
-/// (below) has never had a config knob either, and `ConnectionConfig` has
-/// no pool-size field for any backend today; adding one here would be
-/// plumbing ahead of a real need. 5 comfortably covers typical per-request
-/// read fan-out (a handful of concurrently eager-loaded relations)
-/// without opening enough file descriptors to matter.
-const SQLITE_READ_MAX_CONNECTIONS: u32 = 5;
+fn reader_limit(value: Option<&str>) -> Result<u32, AppError> {
+    match value {
+        None => Ok(5),
+        Some(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=1024).contains(n))
+            .ok_or_else(|| {
+                AppError::Config(Box::new(std::io::Error::other(
+                    "DB_SQLITE_READERS must be an integer between 1 and 1024",
+                )))
+            }),
+    }
+}
 
 /// Which real database engine `DATABASE_URL` selected - set once, inside
 /// [`connect`], by reading the URL's own scheme (`sqlite://` vs
@@ -113,10 +143,22 @@ tokio::task_local! {
 /// `sqlx-sqlite`'s own URL parser) - appended automatically here so an
 /// app's `.env` doesn't need to change to keep today's "just works on
 /// first run" behavior.
+///
+/// `DB_SQLITE_READERS` sets the limit per read pool (1..=1024, default 5).
+/// The SQLite writer always uses one connection.
 pub async fn connect(database_url: &str) -> Result<(), AppError> {
     sqlx::any::install_default_drivers();
 
-    let backend = ensure_backend(database_url)?;
+    let backend = parse_backend(database_url)?;
+    let max_readers = if backend == Backend::Sqlite {
+        let value = std::env::var_os("DB_SQLITE_READERS");
+        Some(reader_limit(
+            value.as_ref().map(|v| v.to_str().unwrap_or_default()),
+        )?)
+    } else {
+        None
+    };
+    BACKEND.set(backend).ok();
 
     // `sqlx::any::AnyConnectOptions::from_str` parses `database_url` with
     // the `url` crate's strict RFC 3986 parser (confirmed by reading
@@ -257,33 +299,48 @@ pub async fn connect(database_url: &str) -> Result<(), AppError> {
     // reads+writes via row-level locking, so a second pool would buy
     // nothing; `read_pool()` just returns the same pool `pool()` does for
     // those backends.
-    let read_pool = if backend == Backend::Sqlite {
+    #[cfg(feature = "sqlite")]
+    let mut native_reader = None;
+    #[cfg(feature = "sqlite")]
+    let mut worker_options = None;
+    let read_pool = if let Some(readers) = max_readers {
         let read_only_url = append_sqlite_url_param(database_url, "mode=ro");
         let read_only_options = AnyConnectOptions::from_str(&read_only_url)
             .map_err(|e| AppError::Config(Box::new(e)))?;
         #[cfg(feature = "sqlite")]
         {
-            use sqlx::Executor;
-            let sqlite_options = sqlx::sqlite::SqliteConnectOptions::from_str(&read_only_url)
-                .map_err(|e| AppError::Config(Box::new(e)))?;
-            let fast_pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .min_connections(1)
-                .max_connections(SQLITE_READ_MAX_CONNECTIONS)
-                .after_connect(|conn, _meta| {
-                    Box::pin(async move {
-                        conn.execute("PRAGMA busy_timeout = 5000;").await?;
-                        Ok(())
-                    })
-                })
-                .connect_with(sqlite_options)
+            let options = sqlx::sqlite::SqliteConnectOptions::from_str(&read_only_url)
+                .map_err(|e| AppError::Config(Box::new(e)))?
+                .busy_timeout(std::time::Duration::from_secs(5));
+            // Ask the active writer which file SQLite actually opened. This
+            // also handles Windows drive paths and URL decoding consistently.
+            // Leave connection-specific URL settings with SQLx.
+            if !database_url.contains('?') && !database_url.contains(":memory:") {
+                if let Ok(path) = sqlx::query_scalar::<_, String>(
+                    "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                )
+                .fetch_one(&pool)
                 .await
-                .map_err(|e| AppError::Internal(Box::new(e)))?;
-            SQLITE_FAST_POOL.set(fast_pool).ok();
+                {
+                    if !path.is_empty() {
+                        worker_options = Some(SqliteWorkerOptions {
+                            path: path.into(),
+                            readers: (readers as usize).min(32),
+                            pool: tokio::sync::OnceCell::new(),
+                        });
+                    }
+                }
+            }
+            native_reader = Some(
+                sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(readers)
+                    .connect_lazy_with(options),
+            );
         }
         Some(
             AnyPoolOptions::new()
                 .min_connections(1)
-                .max_connections(SQLITE_READ_MAX_CONNECTIONS)
+                .max_connections(readers)
                 .after_connect(|conn, _meta| {
                     Box::pin(async move {
                         use sqlx::Executor;
@@ -313,6 +370,14 @@ pub async fn connect(database_url: &str) -> Result<(), AppError> {
             "connect() called more than once",
         )))
     })?;
+    #[cfg(feature = "sqlite")]
+    if let Some(native_reader) = native_reader {
+        SQLITE_FAST_POOL.set(native_reader).ok();
+    }
+    #[cfg(feature = "sqlite")]
+    if let Some(worker_options) = worker_options {
+        SQLITE_WORKERS.set(worker_options).ok();
+    }
     if let Some(read_pool) = read_pool {
         // `POOL.set` above already guards against `connect()` running
         // twice - this can't fail in practice, `.ok()` just avoids a
@@ -464,8 +529,9 @@ pub fn pool() -> Result<&'static AnyPool, AppError> {
     })
 }
 
-/// The pool `QueryBuilder`'s own read methods (`get`/`first`/`count`)
-/// resolve through - a dedicated, engine-enforced read-only SQLite
+/// The generic pool for fallback and explicit read queries.
+/// Eligible SQLite lists and counts use dedicated workers.
+/// For SQLite this is a dedicated, engine-enforced read-only
 /// connection pool (`?mode=ro`, see [`connect`]'s own doc comment) that
 /// lets reads proceed concurrently with each other and with the single
 /// writer connection, instead of serializing behind it the way they do
@@ -523,6 +589,15 @@ pub async fn with_pool_override<F: Future>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_reader_limits() {
+        assert_eq!(reader_limit(None).unwrap(), 5);
+        assert_eq!(reader_limit(Some("2")).unwrap(), 2);
+        for value in ["", "0", "1.1", "-1", "1025", "invalid"] {
+            assert!(reader_limit(Some(value)).is_err());
+        }
+    }
 
     #[test]
     fn parse_backend_recognizes_sqlite() {

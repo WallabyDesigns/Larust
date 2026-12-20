@@ -132,7 +132,7 @@ async fn delete_expired(pool: &AnyPool, now: i64) -> Result<(), AppError> {
         "DELETE FROM cache_items WHERE expires_at <= {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(now)
         .execute(pool)
         .await
@@ -228,7 +228,7 @@ pub(crate) async fn get<T: DeserializeOwned>(key: &str) -> Result<Option<T>, App
         "SELECT value, expires_at FROM cache_items WHERE \"key\" = {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    let row: Option<(String, i64)> = sqlx::query_as(&select_sql)
+    let row: Option<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
         .bind(key)
         .fetch_optional(pool)
         .await
@@ -246,7 +246,10 @@ pub(crate) async fn get<T: DeserializeOwned>(key: &str) -> Result<Option<T>, App
             "DELETE FROM cache_items WHERE \"key\" = {}",
             larust_orm::placeholder(larust_orm::backend(), 1)
         );
-        let _ = sqlx::query(&delete_sql).bind(key).execute(pool).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(delete_sql))
+            .bind(key)
+            .execute(pool)
+            .await;
         return Ok(None);
     }
 
@@ -265,7 +268,7 @@ pub(crate) async fn forget(key: &str) -> Result<(), AppError> {
         "DELETE FROM cache_items WHERE \"key\" = {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(key)
         .execute(pool)
         .await

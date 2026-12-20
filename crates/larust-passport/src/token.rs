@@ -93,11 +93,12 @@ async fn exchange_authorization_code(
          FROM oauth_auth_codes WHERE code_hash = {}",
         larust_orm::placeholder(backend, 1)
     );
-    let row: Option<(String, i64, String, String, String, i64)> = sqlx::query_as(&select_sql)
-        .bind(&code_hash)
-        .fetch_optional(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
+    let row: Option<(String, i64, String, String, String, i64)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
+            .bind(&code_hash)
+            .fetch_optional(pool)
+            .await
+            .map_err(|source| AppError::Internal(Box::new(source)))?;
     let Some((row_client_id, user_id, row_redirect_uri, scopes, code_challenge, expires_at)) = row
     else {
         return Err(OAuthError::InvalidGrant(
@@ -151,7 +152,7 @@ async fn exchange_authorization_code(
         "DELETE FROM oauth_auth_codes WHERE code_hash = {}",
         larust_orm::placeholder(backend, 1)
     );
-    let deleted = sqlx::query(&delete_sql)
+    let deleted = sqlx::query(sqlx::AssertSqlSafe(delete_sql))
         .bind(&code_hash)
         .execute(pool)
         .await
@@ -222,7 +223,7 @@ async fn exchange_refresh_token(
          WHERE r.token_hash = {}",
         larust_orm::placeholder(backend, 1)
     );
-    let row: Option<RefreshTokenRow> = sqlx::query_as(&select_sql)
+    let row: Option<RefreshTokenRow> = sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
         .bind(&token_hash)
         .fetch_optional(pool)
         .await
@@ -294,7 +295,7 @@ async fn issue_tokens(
         larust_orm::placeholder(backend, 4),
         larust_orm::placeholder(backend, 5),
     );
-    sqlx::query(&insert_access_sql)
+    sqlx::query(sqlx::AssertSqlSafe(insert_access_sql))
         .bind(hash_secret(&access_token))
         .bind(client_id)
         .bind(user_id)
@@ -320,7 +321,7 @@ async fn issue_tokens(
             larust_orm::placeholder(backend, 2),
             larust_orm::placeholder(backend, 3),
         );
-        sqlx::query(&insert_refresh_sql)
+        sqlx::query(sqlx::AssertSqlSafe(insert_refresh_sql))
             .bind(hash_secret(&refresh_token))
             .bind(access_token_id)
             .bind(now_unix_secs() + REFRESH_TOKEN_TTL_SECS)
@@ -346,7 +347,7 @@ async fn find_access_token_id(pool: &AnyPool, plaintext_token: &str) -> Result<i
         "SELECT id FROM oauth_access_tokens WHERE token_hash = {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    let (id,): (i64,) = sqlx::query_as(&select_sql)
+    let (id,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
         .bind(hash_secret(plaintext_token))
         .fetch_one(pool)
         .await
@@ -372,7 +373,7 @@ async fn revoke_access_row(pool: &AnyPool, id: i64) -> Result<(), AppError> {
         "UPDATE oauth_access_tokens SET revoked = 1 WHERE id = {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .execute(pool)
         .await
@@ -385,7 +386,7 @@ async fn revoke_refresh_row(pool: &AnyPool, id: i64) -> Result<(), AppError> {
         "UPDATE oauth_refresh_tokens SET revoked = 1 WHERE id = {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .execute(pool)
         .await
@@ -413,7 +414,7 @@ pub async fn revoke_access_token(token: &str) -> Result<(), AppError> {
         "SELECT id FROM oauth_access_tokens WHERE token_hash = {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    let row: Option<(i64,)> = sqlx::query_as(&select_sql)
+    let row: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
         .bind(&token_hash)
         .fetch_optional(pool)
         .await
@@ -428,7 +429,7 @@ pub async fn revoke_access_token(token: &str) -> Result<(), AppError> {
         "UPDATE oauth_refresh_tokens SET revoked = 1 WHERE access_token_id = {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    sqlx::query(&revoke_refresh_sql)
+    sqlx::query(sqlx::AssertSqlSafe(revoke_refresh_sql))
         .bind(access_token_id)
         .execute(pool)
         .await
@@ -450,7 +451,7 @@ pub async fn revoke_refresh_token(token: &str) -> Result<(), AppError> {
         "UPDATE oauth_refresh_tokens SET revoked = 1 WHERE token_hash = {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(hash_secret(token))
         .execute(pool)
         .await

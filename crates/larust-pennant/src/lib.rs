@@ -143,7 +143,7 @@ pub async fn active(name: &str, scope: Option<&str>, default: bool) -> Result<bo
         larust_orm::placeholder(backend, 1),
         larust_orm::placeholder(backend, 2),
     );
-    let row: Option<(i64,)> = sqlx::query_as(&select_sql)
+    let row: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
         .bind(name)
         .bind(normalize_scope(scope))
         .fetch_optional(pool)
@@ -214,7 +214,7 @@ pub async fn forget(name: &str, scope: Option<&str>) -> Result<(), AppError> {
         larust_orm::placeholder(backend, 1),
         larust_orm::placeholder(backend, 2),
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(name)
         .bind(normalize_scope(scope))
         .execute(pool)
@@ -238,7 +238,7 @@ pub async fn purge(name: &str) -> Result<(), AppError> {
         "DELETE FROM feature_flags WHERE name = {}",
         larust_orm::placeholder(backend, 1)
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(name)
         .execute(pool)
         .await

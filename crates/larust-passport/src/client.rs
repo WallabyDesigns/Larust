@@ -58,7 +58,7 @@ pub async fn create_client(
         larust_orm::placeholder(backend, 5),
         larust_orm::placeholder(backend, 6),
     );
-    sqlx::query(&insert_sql)
+    sqlx::query(sqlx::AssertSqlSafe(insert_sql))
         .bind(&client_id)
         .bind(&client_secret_hash)
         .bind(name)
@@ -115,11 +115,12 @@ pub(crate) async fn find_client(
     // `!= 0` conversion is done by hand; the identical pattern
     // `larust-permissions`'s own `has_role`/`has_permission_to` already
     // establish for their own `SELECT EXISTS(...)` columns.
-    let row: Option<(Option<String>, String, i64)> = sqlx::query_as(&select_sql)
-        .bind(client_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
+    let row: Option<(Option<String>, String, i64)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
+            .bind(client_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|source| AppError::Internal(Box::new(source)))?;
 
     Ok(row.map(
         |(client_secret_hash, redirect_uri, is_confidential)| ClientRecord {

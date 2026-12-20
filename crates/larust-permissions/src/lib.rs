@@ -391,7 +391,7 @@ async fn named_id(pool: &AnyPool, table: &str, name: &str) -> Result<Option<i64>
     if layout.guard.is_some() {
         sql.push_str(&format!(" AND guard_name = {}", placeholders.next()));
     }
-    let mut query = sqlx::query_as::<_, (i64,)>(&sql).bind(name.to_string());
+    let mut query = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql)).bind(name.to_string());
     if let Some(guard) = layout.guard {
         query = query.bind(guard);
     }
@@ -413,11 +413,15 @@ async fn create_named(table: &str, name: &str) -> Result<(), AppError> {
     ensure_tables(pool).await?;
     let layout = layout();
     let Some(guard) = layout.guard else {
-        sqlx::query(&insert_ignore_sql(table, &["name"], &[]))
-            .bind(name.to_string())
-            .execute(pool)
-            .await
-            .map_err(internal)?;
+        sqlx::query(sqlx::AssertSqlSafe(insert_ignore_sql(
+            table,
+            &["name"],
+            &[],
+        )))
+        .bind(name.to_string())
+        .execute(pool)
+        .await
+        .map_err(internal)?;
         return Ok(());
     };
     // Spatie's unique key is (name, guard_name), but checking first keeps
@@ -427,11 +431,11 @@ async fn create_named(table: &str, name: &str) -> Result<(), AppError> {
     if named_id(pool, table, name).await?.is_some() {
         return Ok(());
     }
-    sqlx::query(&insert_ignore_sql(
+    sqlx::query(sqlx::AssertSqlSafe(insert_ignore_sql(
         table,
         &["name", "guard_name"],
         &TIMESTAMPS,
-    ))
+    )))
     .bind(name.to_string())
     .bind(guard)
     .execute(pool)
@@ -454,7 +458,7 @@ async fn link_user(
         columns.push("model_type");
     }
     let sql = insert_ignore_sql(table, &columns, &[]);
-    let mut query = sqlx::query(&sql).bind(user_id).bind(id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id).bind(id);
     if let Some(model_type) = layout.model_type {
         query = query.bind(model_type);
     }
@@ -496,11 +500,11 @@ pub async fn grant_role_permission(
         return Err(AppError::NotFound);
     };
 
-    sqlx::query(&insert_ignore_sql(
+    sqlx::query(sqlx::AssertSqlSafe(insert_ignore_sql(
         layout().role_permissions,
         &["role_id", "permission_id"],
         &[],
-    ))
+    )))
     .bind(role_id)
     .bind(permission_id)
     .execute(pool)
@@ -560,7 +564,9 @@ pub async fn remove_role<U: Authenticatable>(
     if layout.model_type.is_some() {
         delete_sql.push_str(&format!(" AND model_type = {}", placeholders.next()));
     }
-    let mut query = sqlx::query(&delete_sql).bind(user.auth_id()).bind(role_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(delete_sql))
+        .bind(user.auth_id())
+        .bind(role_id);
     if let Some(model_type) = layout.model_type {
         query = query.bind(model_type);
     }
@@ -598,7 +604,7 @@ pub async fn has_role<U: Authenticatable>(user: &U, role: impl RoleName) -> Resu
          )",
         layout.user_roles,
     );
-    let mut query = sqlx::query_as::<_, (i64,)>(&sql);
+    let mut query = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql));
     query = binds.bind(query);
     query = query.bind(role.name());
     if let Some(guard) = layout.guard {
@@ -617,8 +623,8 @@ struct UserBinds {
 impl UserBinds {
     fn bind<'q, O>(
         &self,
-        query: sqlx::query::QueryAs<'q, sqlx::Any, O, sqlx::any::AnyArguments<'q>>,
-    ) -> sqlx::query::QueryAs<'q, sqlx::Any, O, sqlx::any::AnyArguments<'q>> {
+        query: sqlx::query::QueryAs<'q, sqlx::Any, O, sqlx::any::AnyArguments>,
+    ) -> sqlx::query::QueryAs<'q, sqlx::Any, O, sqlx::any::AnyArguments> {
         let query = query.bind(self.user_id);
         match self.model_type {
             Some(model_type) => query.bind(model_type),
@@ -717,7 +723,7 @@ pub async fn has_permission_to<U: Authenticatable>(
         role_permissions = layout.role_permissions,
     );
     let mut query = direct_binds
-        .bind(sqlx::query_as::<_, (i64,)>(&sql))
+        .bind(sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql)))
         .bind(permission.name());
     if let Some(guard) = layout.guard {
         query = query.bind(guard);

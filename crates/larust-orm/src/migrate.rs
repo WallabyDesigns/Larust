@@ -125,7 +125,7 @@ pub async fn run(migrations_dir: &Path) -> Result<(), AppError> {
         // `raw_sql` delegates statement parsing to SQLite, so trigger
         // bodies, comments, and string literals containing semicolons work
         // correctly. Splitting on `;` here used to corrupt valid migrations.
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Internal(Box::new(e)))?;
@@ -208,12 +208,13 @@ pub async fn fresh(migrations_dir: &Path) -> Result<(), AppError> {
     }
 
     for table in &tables {
+        let table = table.replace('"', "\"\"");
         let sql = if backend() == Backend::Postgres {
             format!("DROP TABLE \"{table}\" CASCADE")
         } else {
             format!("DROP TABLE \"{table}\"")
         };
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&mut *conn)
             .await
             .map_err(|e| AppError::Internal(Box::new(e)))?;

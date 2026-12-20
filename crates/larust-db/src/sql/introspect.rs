@@ -52,21 +52,27 @@ pub async fn list_indexes(table: &str) -> Result<Vec<serde_json::Value>, AppErro
     let rows = match larust_orm::backend() {
         Backend::Sqlite => {
             let sql = format!("PRAGMA index_list(\"{table}\")");
-            sqlx::query(&sql).fetch_all(pool).await.map_err(internal)?
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_all(pool)
+                .await
+                .map_err(internal)?
         }
         Backend::MySql => {
             // ANSI_QUOTES is set for the session (see `larust_orm::connect`'s
             // `after_connect` hook), so a double-quoted identifier works
             // here exactly like it does in ordinary SELECTs.
             let sql = format!("SHOW INDEX FROM \"{table}\"");
-            sqlx::query(&sql).fetch_all(pool).await.map_err(internal)?
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_all(pool)
+                .await
+                .map_err(internal)?
         }
         backend @ Backend::Postgres => {
             let sql = format!(
                 "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = {}",
                 larust_orm::placeholder(backend, 1)
             );
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(table)
                 .fetch_all(pool)
                 .await
@@ -83,7 +89,10 @@ pub async fn list_foreign_keys(table: &str) -> Result<Vec<serde_json::Value>, Ap
     let rows = match larust_orm::backend() {
         Backend::Sqlite => {
             let sql = format!("PRAGMA foreign_key_list(\"{table}\")");
-            sqlx::query(&sql).fetch_all(pool).await.map_err(internal)?
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_all(pool)
+                .await
+                .map_err(internal)?
         }
         Backend::MySql => {
             let sql = "SELECT column_name, referenced_table_name, referenced_column_name, \
@@ -127,7 +136,10 @@ pub async fn table_columns(table: &str) -> Result<Vec<ColumnInfo>, AppError> {
     match larust_orm::backend() {
         Backend::Sqlite => {
             let sql = format!("PRAGMA table_info(\"{table}\")");
-            let rows = sqlx::query(&sql).fetch_all(pool).await.map_err(internal)?;
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_all(pool)
+                .await
+                .map_err(internal)?;
             Ok(rows
                 .iter()
                 .map(|row| {
@@ -148,7 +160,7 @@ pub async fn table_columns(table: &str) -> Result<Vec<ColumnInfo>, AppError> {
                  WHERE table_name = {} ORDER BY ordinal_position",
                 larust_orm::placeholder(backend, 1)
             );
-            let rows = sqlx::query(&sql)
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(table)
                 .fetch_all(pool)
                 .await
@@ -180,7 +192,10 @@ pub async fn primary_key_columns(table: &str) -> Result<Vec<String>, AppError> {
             // within the primary key (0 = not part of it) - ordering by
             // it directly reconstructs composite-key column order.
             let sql = format!("PRAGMA table_info(\"{table}\")");
-            let rows = sqlx::query(&sql).fetch_all(pool).await.map_err(internal)?;
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_all(pool)
+                .await
+                .map_err(internal)?;
             let mut pk: Vec<(i64, String)> = rows
                 .iter()
                 .filter_map(|row| {
@@ -205,7 +220,7 @@ pub async fn primary_key_columns(table: &str) -> Result<Vec<String>, AppError> {
                  ORDER BY kcu.ordinal_position",
                 larust_orm::placeholder(backend, 1)
             );
-            let rows = sqlx::query(&sql)
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(table)
                 .fetch_all(pool)
                 .await

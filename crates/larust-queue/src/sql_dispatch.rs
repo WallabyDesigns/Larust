@@ -24,7 +24,7 @@ pub(crate) async fn dispatch<J: Job>(job: &J) -> Result<(), AppError> {
         larust_orm::placeholder(backend, 3),
         larust_orm::placeholder(backend, 4),
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(J::JOB_TYPE)
         .bind(payload)
         .bind(now)

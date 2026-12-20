@@ -187,7 +187,7 @@ pub(crate) async fn ensure_tables(pool: &AnyPool) -> Result<(), AppError> {
              )",
         ],
     };
-    for statement in statements {
+    for &statement in statements {
         sqlx::query(statement)
             .execute(pool)
             .await

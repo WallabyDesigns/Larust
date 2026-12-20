@@ -39,6 +39,22 @@ pub struct EnvConversion {
     /// `MAIL_MAILER`/`DB_CONNECTION` value) - meant to be folded into
     /// `ConversionReport.not_attempted` by the caller.
     pub notes: Vec<String>,
+    /// Source key -> how its value was quoted, for every quoted value -
+    /// so [`rewrite`] writes each one back in the same quotes (a
+    /// single-quoted value stays literal; a double-quoted one keeps its
+    /// escapes and `${VAR}` interpolation) instead of bare, which `dotenvy`
+    /// cannot read when the value holds a space and then stops loading the
+    /// rest of the file.
+    pub quoting: Vec<(String, Quote)>,
+}
+
+/// How a source `.env` value was written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Quote {
+    #[default]
+    Bare,
+    Single,
+    Double,
 }
 
 /// Laravel env var name -> the identical Larust one, for every field where
@@ -72,13 +88,16 @@ pub fn convert(source: &str) -> EnvConversion {
     let mut db_fields: DbFields = DbFields::default();
     let mut seen = std::collections::HashSet::new();
 
-    for (key, value) in parse_lines(source) {
+    for (key, value, quote) in parse_lines(source) {
         // dotenvy (and Laravel's own .env loader) both keep the first
         // assignment when a key repeats - matched here so the translated
         // file reflects what actually gets read at runtime, not whatever
         // a later duplicate line happened to say.
         if !seen.insert(key.clone()) {
             continue;
+        }
+        if quote != Quote::Bare {
+            result.quoting.push((key.clone(), quote));
         }
 
         if DIRECT_PASSTHROUGH.contains(&key.as_str()) {
@@ -183,8 +202,8 @@ fn warn_if_interpolated(key: &str, value: &str, notes: &mut Vec<String>) {
 pub fn db_connection(source: &str) -> Option<String> {
     parse_lines(source)
         .into_iter()
-        .find(|(key, _)| key == "DB_CONNECTION")
-        .map(|(_, value)| value)
+        .find(|(key, _, _)| key == "DB_CONNECTION")
+        .map(|(_, value, _)| value)
 }
 
 /// Every connection Larust's own `config/database.rs` names -
@@ -308,7 +327,7 @@ pub fn rewrite(template: &str, conversion: &EnvConversion) -> String {
                 applied.insert(k);
                 out.push_str(k);
                 out.push('=');
-                out.push_str(v);
+                out.push_str(&dotenv_value(k, v, conversion));
                 out.push('\n');
             }
             None => {
@@ -327,7 +346,7 @@ pub fn rewrite(template: &str, conversion: &EnvConversion) -> String {
         for (k, v) in &missing {
             out.push_str(k);
             out.push('=');
-            out.push_str(v);
+            out.push_str(&dotenv_value(k, v, conversion));
             out.push('\n');
         }
     }
@@ -337,12 +356,42 @@ pub fn rewrite(template: &str, conversion: &EnvConversion) -> String {
         for (k, v) in &conversion.carried_over {
             out.push_str(k);
             out.push('=');
-            out.push_str(v);
+            out.push_str(&dotenv_value(k, v, conversion));
             out.push('\n');
         }
     }
 
     out
+}
+
+/// `value` as `dotenvy` will read it back: in its source quotes when it had
+/// them (single quotes only while the value holds no `'`), bare when it
+/// needs none, else quoted - single quotes when that keeps it literal,
+/// double quotes (escaping `\\` and `"`) when it has a `'` or a `$` a bare
+/// value would have interpolated.
+fn dotenv_value(key: &str, value: &str, conversion: &EnvConversion) -> String {
+    let quote = conversion
+        .quoting
+        .iter()
+        .find(|(k, _)| k == key)
+        .map_or(Quote::Bare, |(_, q)| *q);
+    match quote {
+        Quote::Single if !value.contains('\'') => return format!("'{value}'"),
+        // Still escaped as in the source: `parse_lines` keeps the inside verbatim.
+        Quote::Double => return format!("\"{value}\""),
+        _ => {}
+    }
+    let needs_quotes = value.starts_with('#')
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '`'));
+    if !needs_quotes {
+        value.to_string()
+    } else if !value.contains('\'') && !value.contains('$') {
+        format!("'{value}'")
+    } else {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    }
 }
 
 /// Guards `rewrite`'s per-line key extraction against a prose comment that
@@ -356,11 +405,13 @@ fn is_env_key_shape(key: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// Splits `source` into `(key, value)` pairs - blank lines and `#`-comment
-/// lines skipped, one layer of surrounding `"`/`'` quotes stripped from the
-/// value (Laravel's own `.env` convention; `dotenvy` reads the same
-/// shape, so this mirrors what actually lands in `std::env` at runtime).
-fn parse_lines(source: &str) -> Vec<(String, String)> {
+/// Splits `source` into `(key, value, quote)` triples - blank lines and
+/// `#`-comment lines skipped, one layer of surrounding `"`/`'` quotes
+/// stripped from the value and a trailing ` # comment` dropped (Laravel's
+/// own `.env` convention; `dotenvy` reads the same shape, so this mirrors
+/// what actually lands in `std::env` at runtime). A double-quoted value's
+/// escapes are kept as written.
+fn parse_lines(source: &str) -> Vec<(String, String, Quote)> {
     source
         .lines()
         .filter_map(|line| {
@@ -369,21 +420,39 @@ fn parse_lines(source: &str) -> Vec<(String, String)> {
                 return None;
             }
             let (key, value) = line.split_once('=')?;
-            Some((key.trim().to_string(), unquote(value.trim())))
+            let (value, quote) = unquote(value.trim());
+            Some((key.trim().to_string(), value, quote))
         })
         .collect()
 }
 
-fn unquote(value: &str) -> String {
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        value[1..value.len() - 1].to_string()
-    } else {
-        value.to_string()
+/// A value without its quotes (up to the closing one; what follows is a
+/// comment), or a bare value without its ` # comment`. An unterminated
+/// quote is kept as written.
+fn unquote(value: &str) -> (String, Quote) {
+    let quote = match value.chars().next() {
+        Some('"') => Quote::Double,
+        Some('\'') => Quote::Single,
+        _ => {
+            let end = value
+                .char_indices()
+                .find(|&(index, c)| c == '#' && value[..index].ends_with(char::is_whitespace))
+                .map_or(value.len(), |(index, _)| index);
+            return (value[..end].trim_end().to_string(), Quote::Bare);
+        }
+    };
+    let mark = if quote == Quote::Double { '"' } else { '\'' };
+    let mut escaped = false;
+    for (index, c) in value.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote == Quote::Double {
+            escaped = true;
+        } else if c == mark {
+            return (value[1..index].to_string(), quote);
+        }
     }
+    (value.to_string(), Quote::Bare)
 }
 
 #[cfg(test)]
@@ -645,5 +714,97 @@ mod tests {
         assert!(result.contains(
             "# Base URL used by url()/asset() to build absolute URLs from a relative path."
         ));
+    }
+
+    /// Parses `rewrite`'s output with dotenvy (what the generated app
+    /// loads it with): every pair, or the parse error.
+    fn dotenvy_pairs(text: &str) -> Result<Vec<(String, String)>, dotenvy::Error> {
+        dotenvy::from_read_iter(text.as_bytes()).collect()
+    }
+
+    #[test]
+    fn rewrite_quotes_values_dotenvy_cannot_read_bare() {
+        let source = "APP_NAME=\"Wallaby Panel\"\nSTRIPE_KEY=sk_test\nCUSTOM_GREETING='Hello there # not a comment'\n";
+        let result = rewrite(TEMPLATE, &convert(source));
+        assert!(result.contains("APP_NAME=\"Wallaby Panel\""), "{result}");
+        let pairs = dotenvy_pairs(&result).expect("dotenvy reads every line");
+        let value = |key: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(value("APP_NAME"), Some("Wallaby Panel"));
+        assert_eq!(
+            value("STRIPE_KEY"),
+            Some("sk_test"),
+            "keys after it still load"
+        );
+        assert_eq!(
+            value("CUSTOM_GREETING"),
+            Some("Hello there # not a comment")
+        );
+    }
+
+    #[test]
+    fn rewrite_keeps_each_values_quoting_semantics() {
+        let source = r#"LITERAL='price $5 \n'
+ESCAPED="say \"hi\""
+PLAIN=simple-value
+EMPTY=
+"#;
+        let result = rewrite(TEMPLATE, &convert(source));
+        assert!(
+            result.contains(r"LITERAL='price $5 \n'"),
+            "single quotes stay literal: {result}"
+        );
+        assert!(
+            result.contains(r#"ESCAPED="say \"hi\"""#),
+            "double-quoted escapes kept: {result}"
+        );
+        assert!(
+            result.contains("PLAIN=simple-value\n"),
+            "plain values stay bare"
+        );
+        assert!(result.contains("EMPTY=\n"));
+        let pairs = dotenvy_pairs(&result).expect("dotenvy reads every line");
+        let value = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        assert_eq!(
+            value("LITERAL").as_deref(),
+            Some(r"price $5 \n"),
+            "no escape or interpolation"
+        );
+        assert_eq!(value("ESCAPED").as_deref(), Some("say \"hi\""));
+    }
+
+    #[test]
+    fn a_bare_value_with_spaces_is_quoted_on_the_way_out() {
+        // Laravel's loader rejects this too, but the converted file should
+        // at least not stop dotenvy at this line.
+        let result = rewrite(TEMPLATE, &convert("APP_NAME=My App\nAPP_ENV=production\n"));
+        let pairs = dotenvy_pairs(&result).expect("dotenvy reads every line");
+        assert!(
+            pairs.contains(&("APP_NAME".to_string(), "My App".to_string())),
+            "{result}"
+        );
+        assert!(pairs.contains(&("APP_ENV".to_string(), "production".to_string())));
+    }
+
+    #[test]
+    fn inline_comments_are_not_part_of_the_value() {
+        let conversion = convert(
+            "APP_ENV=production # live\nAPP_NAME=\"My App\" # shown in titles\nSTRIPE_KEY=sk#1\n",
+        );
+        assert_eq!(recognized(&conversion, "APP_ENV"), Some("production"));
+        assert_eq!(recognized(&conversion, "APP_NAME"), Some("My App"));
+        assert_eq!(
+            conversion
+                .carried_over
+                .iter()
+                .find(|(k, _)| k == "STRIPE_KEY")
+                .map(|(_, v)| v.as_str()),
+            Some("sk#1"),
+            "a # inside a bare value is not a comment"
+        );
     }
 }

@@ -17,10 +17,17 @@ homepage.workspace = true
 # same version directly instead - the one place this crate's own version
 # now needs to be kept in sync with the workspace root's `sqlx` line by
 # hand, the real cost of this workaround.
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "any", "derive"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "any", "derive"] }
 larust-core = { workspace = true }
 tokio = { workspace = true }
 sha2 = { workspace = true }
+tracing = { workspace = true }
+futures-util = { version = "0.3", optional = true }
+async-channel = { version = "2", optional = true }
+rusqlite = { version = "0.43", features = ["column_decltype"], optional = true }
+sqlx-core = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 # `default = ["sqlite"]`, not all three: this crate is reachable through
 # a lot of unguarded `{ workspace = true }` edges elsewhere in this
@@ -43,7 +50,11 @@ sha2 = { workspace = true }
 # any of this.
 [features]
 default = ["sqlite"]
-sqlite = ["sqlx/sqlite"]
+sqlite = [
+    "sqlx/sqlite", "dep:futures-util", "dep:async-channel", "dep:rusqlite",
+    "dep:sqlx-core", "dep:serde", "dep:serde_json",
+]
+sqlite-read-workers = ["sqlite"]
 mysql = ["sqlx/mysql"]
 postgres = ["sqlx/postgres"]
 

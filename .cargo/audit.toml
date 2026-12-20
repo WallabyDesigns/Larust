@@ -13,25 +13,4 @@
 # imply this file is suppressing a failure that was never going to happen.
 
 [advisories]
-ignore = [
-    # libsqlite3-sys: the bundled SQLite copy sqlx's own `sqlite` feature
-    # pulls in (`sqlx-sqlite/bundled`) predates the fix for an uninitialized-
-    # memory info leak (CVSS 6.8). Exploiting it requires a less-trusted
-    # party to have *write access to the database directory itself* (to
-    # plant a crafted `-wal` sidecar with a mismatched page size) - a
-    # different threat model than remote/SQL-injection-style attacks.
-    # A real fix exists (`sqlite-unbundled`, linking the system's own SQLite
-    # instead), but switching to it means every Larust app - including every
-    # `xr new` scaffold - needs a system SQLite dev package at build time
-    # instead of today's zero-setup bundled build. That trade-off is a
-    # deliberate framework-wide decision, not something to flip silently
-    # here; left open for review.
-    "RUSTSEC-2026-0459",
-    # rsa: timing side-channel in `sqlx-mysql`'s own `sha256_password`/
-    # RSA auth-exchange dependency, pinned to `0.9.x` by `sqlx-mysql` 0.8.6
-    # itself - `cargo update -p rsa` confirmed there is no compatible 0.10.x
-    # within that pin, so this needs a `sqlx` version bump to clear, same as
-    # RUSTSEC-2026-0459 above. Only reachable when actually connecting to a
-    # MySQL server that negotiates that specific auth plugin.
-    "RUSTSEC-2023-0071",
-]
+ignore = []

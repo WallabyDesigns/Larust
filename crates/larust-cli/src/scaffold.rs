@@ -2126,7 +2126,7 @@ fn cargo_toml(
     // `"sqlite"` (a converted MySQL/Postgres app needs to actually be able
     // to connect).
     out.push_str(&format!(
-        "sqlx = {{ version = \"0.8\", default-features = false, features = [\"runtime-tokio\", \"{db_driver_feature}\", \"derive\"] }}\n",
+        "sqlx = {{ version = \"0.9.1\", default-features = false, features = [\"runtime-tokio\", \"{db_driver_feature}\", \"derive\"] }}\n",
     ));
     // Same limitation, same reasoning as `sqlx` above: `#[derive(Serialize,
     // Deserialize)]` generates code referencing `::serde::...` directly,
@@ -2136,18 +2136,6 @@ fn cargo_toml(
     // payloads need no such exception: `Event` is `Clone`-based, never
     // serialized.
     out.push_str("serde = { version = \"1\", features = [\"derive\"] }\n");
-    // A transitive dependency (pulled in via ICU/URL-parsing crates several
-    // framework crates use), pinned here for the same reason this repo's
-    // own root `Cargo.toml`/`Cargo.lock` already resolve to it rather than
-    // 1.13.0: `tinyvec` 1.13.0 fails to compile under rustc 1.98+ ("cannot
-    // find macro `vec` in this scope" - confirmed live, reproduced and
-    // fixed by pinning to this exact version). A freshly scaffolded app has
-    // no lockfile of its own yet, so without this it would resolve fresh to
-    // whatever crates.io currently has as latest - silently inheriting that
-    // break the moment someone runs `xr new` on an affected toolchain, with
-    // no framework code of their own to blame. Remove once a fixed release
-    // ships upstream.
-    out.push_str("tinyvec = \"=1.12.0\"\n");
 
     out.push_str("\n[dev-dependencies]\n");
     for (name, dep) in dev_deps {
@@ -2178,6 +2166,7 @@ fn dot_env_contents(tauri: bool) -> String {
          # pgsql, or sqlsrv (see config/database.rs). sqlsrv isn't connectable\n\
          # via this framework's ORM at all - see the larust-mssql crate.\n\
          DB_CONNECTION=sqlite\n\
+         # DB_SQLITE_READERS=5\n\
          # DB_HOST=127.0.0.1\n\
          # DB_PORT=3306\n\
          # DB_DATABASE=larust\n\

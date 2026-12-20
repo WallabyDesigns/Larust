@@ -16,7 +16,7 @@ larust-core = { workspace = true }
 larust-orm = { path = "../larust-orm", version = "0.22.0", default-features = false }
 # Not `workspace = true` for the same reason `larust-orm/Cargo.toml`
 # isn't - see that crate's own comment.
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "any", "derive"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "any", "derive"] }
 redis = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

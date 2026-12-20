@@ -28,3 +28,6 @@ regex = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Round-trips `env::rewrite` output through the loader the generated app
+# actually uses - see `env.rs`'s tests.
+dotenvy = { workspace = true }

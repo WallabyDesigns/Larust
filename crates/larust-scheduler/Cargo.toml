@@ -15,7 +15,7 @@ larust-orm = { path = "../larust-orm", version = "0.22.0", default-features = fa
 jiff-cron = { workspace = true }
 # Not `workspace = true` for the same reason `larust-orm/Cargo.toml`
 # isn't - see that crate's own comment.
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "any", "derive"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "any", "derive"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 

@@ -9,6 +9,50 @@ original staged-release plan - all four planned phases (through M44's
 completion of the Laravel conversion tool) are done; everything since is
 organic, feedback-driven expansion on that base.
 
+## Pending review
+
+**SQLite point reads and scalar existence checks.** Eligible `first()`
+and generated `Model::find()` calls use the SQLite read workers with the
+existing model decoder. `exists()` uses an SQL scalar on every backend.
+The comparison covers default model lookup, existence, and an indexed
+25-row page on a 100,000-post fixture.
+
+**SQLite count queries on read workers.** Eligible `count()` calls
+return the aggregate directly from a dedicated worker. Scoped and
+explicit pools keep their SQLx path, with the same filters and soft deletes.
+
+**Matched SQLite benchmarks.** The standalone [benchmark README](benchmarks/README.md)
+compares both ORMs and a shared SQLite JSON handler. The runner validates
+payloads, records response codes and peak memory, and retains per-run data.
+
+**Native SQLite decoding and JSON projections.** Hot endpoints can decode
+model lists and indexed lookups on a dedicated SQLite worker. A bounded
+query-builder method can also serialize a caller-defined JSON projection
+on that worker, with the builder's filters, ordering, and soft deletes.
+
+**Dedicated workers for SQLite reads.** File-backed SQLite model lists
+and pagination use dedicated workers by default when the query can retain
+its existing row-decoding behavior. SQLx handles explicit pools and other
+queries requiring its connection or decoding semantics. The SQLite driver
+also exposes the worker pool for custom responses. A separate
+[throughput benchmark](benchmarks/posts-list-comparison/matched/THROUGHPUT.md)
+compares fresh queries, per-request serialization, and a prebuilt response.
+
+**SQLite list reads and SQLx 0.9.1.** Model lists fetch up to 128 native
+SQLite rows per batch, with scoped and explicit pools preserved. Applications
+can tune each read pool with `DB_SQLITE_READERS` and opt out of bundled SQLite
+memory accounting in release builds. The writer remains single-connection.
+Matched SQLite, PostgreSQL, and MariaDB runs replace the original read claim.
+See the [upgrade notes](docs/database/migrations-and-query-builder.md) and
+[matched benchmarks](benchmarks/posts-list-comparison/matched/README.md).
+
+**MySQL TINYINT compatibility follow-up.** SQLx's MySQL Any adapter
+rejects TINYINT columns. An app can cast those columns in custom queries.
+A shared driver change also needs a distribution plan because Cargo
+applies [patch.crates-io] only from the consuming workspace root.
+
+## Reviewed milestones
+
 | Milestone | What it added |
 |---|---|
 | M157 | `xr target:share [--undo]` - an opt-in shared Cargo build cache across Larust projects on the same machine, prompted directly by a `cargo-bloat`-driven size review: the *shipped* binary was already small (confirmed at ~21MB for a representative app), but each project's own `target/` directory fully duplicates compiled copies of the same framework crates and third-party dependencies - the real pain point behind the 821 GiB incident M153's build-cache nudge was built for. A "global Larust installation"/dynamic-linking idea was considered and ruled out: Rust has no stable ABI across separate compilations (same rustc version, codegen flags, dependency versions, and feature flags are all required for two compiled artifacts to be interchangeable), so the framework's own generics/macros/async API surface fundamentally can't cross a shared-library boundary without becoming a much more limited, hand-written C-style API - a different, much bigger project, not an optimization of this one. The real, already-available mechanism instead: Cargo's own build-fingerprint cache already deduplicates and reuses compiled artifacts across *any* number of independently-versioned projects that point at the same `target-dir` - an officially-supported Cargo use case, confirmed directly (two freshly-scaffolded throwaway apps, pointed at the same shared directory via this new command: the second app's own `cargo check` finished in 1.5 seconds flat, touching only its own one crate, versus ~33 seconds for the first app that populated the cache - a shared dependency's compiled `.rlib` file's mtime was confirmed completely unchanged between the two builds). Scoped deliberately as per-project opt-in (run `xr target:share` in each project that should join), not a global `~/.cargo/config.toml` change that would silently affect every Rust project on the machine, Larust or not. Writes `[build] target-dir` into the project's own `.cargo/config.toml` as structured TOML (parsed/modified/rewritten, not naive string concatenation - any other existing keys in the file are preserved exactly); `--undo` removes just that key, deleting the whole file if nothing else was in it. The shared directory itself follows this project's own established (deliberately duplicated-per-module, not abstracted) `%LOCALAPPDATA%\larust\<name>`/`$XDG_STATE_HOME`-or-`~/.local/state/larust/<name>` convention already set by `version_check.rs`/`dev_registry.rs`. Two existing pieces of `build_cache.rs` had to learn about this: `target_dir()` previously only checked the `CARGO_TARGET_DIR` *env var*, never a project-local `.cargo/config.toml`'s `[build] target-dir` (the mechanism this feature actually uses) - without the fix, `xr clean`'s own size nudge would have silently pointed at the wrong, now-unused directory for any project that opted in. `xr clean` itself also gained a real safety check (`is_outside_app_root`): once a project's cache can be *shared*, a plain `cargo clean` there wipes compiled artifacts for every other project sharing it too, not just the one it was run from - the confirmation prompt now says so explicitly, which also surfaces (for the first time) the identical, pre-existing risk of a manually-set `CARGO_TARGET_DIR` pointed outside the project. Discoverability for existing projects (started before this command existed, so they'd otherwise never see it) was a direct, explicit follow-up ask: `xr upgrade` was considered and rejected as the place to surface it - it has no project context at all (`cargo install larust-cli --force` against the globally-installed binary, no `app_root`), and is the one command in this CLI that might run fully unattended (a cron job keeping `xr` current), so bolting an interactive question onto it risks hanging automation for an unrelated feature. `notify_if_large`'s existing size nudge (already wired into `xr dev`/`xr optimize`'s startup, already has a real `app_root` in hand) was the right fit instead - a one-line mention of `xr target:share`, gated behind the exact same size threshold as the nudge itself (so it's contextually relevant, not an unrelated interruption) and exactly as passive as the rest of this nudge already is (no prompt, no interactivity, `XR_SKIP_CACHE_CHECK=1` still silences all of it). Verified: 7 new `build_cache.rs` unit tests (env-var-vs-config-file precedence, relative/absolute path resolution from the config file, the new outside-app-root check) and 6 new `target_share.rs` unit tests (fresh-file creation, idempotency, preserving unrelated existing keys, both `--undo` cases); the full real end-to-end smoke test described above; full `larust-cli` suite (238 tests) passing, `cargo clippy -p larust-cli --all-targets -- -D warnings`/`cargo fmt` clean. `docs/cli-reference.md` (new command section) and `docs/deployment-and-desktop-apps.md`'s existing build-size section (a new "Sharing a build cache across projects" subsection, including the `cargo clean` blast-radius caveat) updated. |

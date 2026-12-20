@@ -1,8 +1,7 @@
 use crate::pool::{backend, read_pool, Backend};
 use larust_core::{axum, AppError};
-use sqlx::any::{Any, AnyArguments};
-use sqlx::query::QueryAs;
 use sqlx::AnyPool;
+use sqlx::{Any, Arguments, Database, Encode, Type};
 use std::marker::PhantomData;
 
 /// A dynamically-typed bind value - `where_eq` accepts any of these via
@@ -150,54 +149,19 @@ pub struct QueryBuilder<T> {
 /// backend-agnostic `Any` driver tags the column as its own generic
 /// `BigInt` kind instead and refuses the conversion (confirmed
 /// empirically: decoding fails with "Rust type `bool` is not compatible
-/// with SQL type `BIGINT`" - MySQL's own `Any` adapter doesn't have this
-/// problem, since MySQL's `TINYINT(1)`/`BOOLEAN` gets tagged correctly).
+/// with SQL type `BIGINT`"). MySQL's `Any` adapter in SQLx 0.9.1 rejects
+/// `TINYINT` (including `BOOLEAN`) before model decoding.
 /// No current app model in this workspace has a `bool` field, so this
 /// hasn't needed a real fix yet - if one ever does, decode the column as
 /// `i64` and compare `!= 0` by hand instead (see
 /// `larust-permissions::has_role`/`has_permission_to` for the exact
 /// pattern, needed for their own `SELECT EXISTS(...)` queries).
 ///
-/// **A second, more consequential known gap in the same family: a
-/// `String`-typed field backed by a MySQL `TEXT` (or `TINYTEXT`/
-/// `MEDIUMTEXT`/`LONGTEXT`) column doesn't decode through `Any` at all,
-/// on *any* app model - not just framework-internal ones.** Confirmed
-/// empirically against a real MySQL server: `sqlx-mysql`'s own `Any`
-/// adapter maps every one of those column types to its own generic
-/// `Blob` kind unconditionally (it keys off the wire-protocol
-/// `ColumnType` alone, which doesn't distinguish TEXT from BLOB the way
-/// the column's actual charset does), and `Decode<Any> for String` only
-/// ever accepts `Text`-kind values - decoding fails with "Rust type
-/// `String` is not compatible with SQL type `BLOB`". Only `CHAR`/
-/// `VARCHAR` map to `Any`'s `Text` kind. **A MySQL-targeted app's own
-/// migrations need `VARCHAR(n)` for any column a model reads back as
-/// `String`, not `TEXT`** - every framework-owned table with its own
-/// bootstrap SQL (`larust-http::session`'s `sessions.data`,
-/// `larust-cache`'s `cache_items.value`, `larust-queue`'s `jobs.payload`/
-/// `failed_jobs.error`, `larust-notifications`'s `notifications.data`/
-/// `notification_type`, `larust-sanctum`'s `personal_access_tokens.name`)
-/// already had to make this exact switch, each landing on a generous but
-/// bounded `VARCHAR(4000)` (kept well under MySQL's ~65,535-byte
-/// combined-row-size limit even at `utf8mb4`'s worst-case 4 bytes/char,
-/// confirmed empirically against a real server - `VARCHAR(16383)` alone
-/// already exceeds it once more than one such column shares a row).
-/// There is no known workaround for genuinely unbounded content (a long
-/// blog post body, say) beyond raising that cap and accepting the
-/// row-size math, or waiting for an upstream `sqlx` fix - MySQL/`Any`
-/// support in this framework is not a byte-for-byte drop-in replacement
-/// for SQLite's own effectively-unlimited `TEXT` in that one specific
-/// respect.
+/// Older SQLx versions treated MySQL TEXT as BLOB through Any. The 0.9.1
+/// driver checks the column collation to distinguish text from binary data.
+/// Existing Larust schemas can still use their bounded VARCHAR columns.
 ///
-/// **Postgres has neither gap - confirmed empirically against a real
-/// server, not just inferred from its type system.** A native `BOOLEAN`
-/// column decodes straight into `bool` through `Any` with no `i64`
-/// workaround needed, and a `TEXT` column of several thousand characters
-/// decodes straight into `String` with no `VARCHAR(n)` cap needed -
-/// Postgres's own `Any` adapter tags both correctly (`Bool`/`Text` kind),
-/// unlike SQLite's/MySQL's own adapters. Every framework-owned table's
-/// Postgres arm (see `larust-cache`/`larust-queue`/`larust-sanctum`/
-/// `larust-notifications`/`larust-http::session`) uses plain `TEXT`, not
-/// a MySQL-style `VARCHAR(4000)` cap, on the strength of this.
+/// PostgreSQL's Any adapter supports native BOOLEAN and TEXT columns.
 impl<T> QueryBuilder<T>
 where
     T: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> + Send + Unpin,
@@ -448,7 +412,102 @@ where
     }
 
     pub async fn get(self) -> Result<Vec<T>, AppError> {
+        #[cfg(feature = "sqlite")]
+        if let Some(workers) = crate::pool::sqlite_read_workers().await {
+            let sql = self.build_sql(Backend::Sqlite, None);
+            let bindings = sqlite_bindings(&self.wheres)?;
+            if let Some(rows) = workers
+                .read(move |conn| crate::sqlite_reads::rows::fetch(conn, &sql, &bindings))
+                .await?
+            {
+                return rows.decode();
+            }
+        }
+        #[cfg(feature = "sqlite")]
+        if let Some(pool) = crate::pool::sqlite_fast_pool() {
+            // Preserve custom FromRow<AnyRow> implementations on existing models.
+            return self
+                .sqlite_list(pool, |row| T::from_row(&sqlx::any::AnyRow::try_from(row)?))
+                .await;
+        }
         self.get_on(read_pool()?).await
+    }
+
+    /// Decode directly on a SQLite read worker. Supply a decoder with the same
+    /// result as the model's SQLx `FromRow` implementation. When a dedicated
+    /// worker is unavailable, including in a scoped pool, use normal `get()`.
+    #[cfg(feature = "sqlite")]
+    pub async fn get_sqlite_decoded(
+        self,
+        mut decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<Vec<T>, AppError>
+    where
+        T: 'static,
+    {
+        if let Some(workers) = crate::pool::sqlite_read_workers().await {
+            return self
+                .with_worker_rows(workers, move |rows| {
+                    let mut models = Vec::new();
+                    while let Some(row) = rows.next().map_err(sqlite_error)? {
+                        models.push(decode(row).map_err(sqlite_error)?);
+                    }
+                    Ok(models)
+                })
+                .await;
+        }
+        self.get().await
+    }
+
+    /// Serialize a limited list into JSON on a SQLite read worker. Call
+    /// `JsonArray::push` with the public projection of each row. The query
+    /// retains this builder's limit, filters, ordering, and soft deletes.
+    ///
+    /// Returns `Ok(None)` when no dedicated worker is available so that the
+    /// caller can use its usual projection with an explicit or scoped pool.
+    #[cfg(feature = "sqlite")]
+    pub async fn get_sqlite_json(
+        &self,
+        mut project: impl FnMut(&rusqlite::Row<'_>, &mut crate::sqlite_reads::JsonArray) -> Result<(), AppError>
+            + Send
+            + 'static,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        if !matches!(self.limit, Some(limit) if limit >= 0) {
+            return Err(AppError::Config(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "get_sqlite_json requires a nonnegative query limit",
+            ))));
+        }
+        let Some(workers) = crate::pool::sqlite_read_workers().await else {
+            return Ok(None);
+        };
+        self.with_worker_rows(workers, move |rows| {
+            let mut array = crate::sqlite_reads::JsonArray::new();
+            while let Some(row) = rows.next().map_err(sqlite_error)? {
+                project(row, &mut array)?;
+            }
+            Ok(array.finish())
+        })
+        .await
+        .map(Some)
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn with_worker_rows<R: Send + 'static>(
+        &self,
+        workers: &crate::sqlite_reads::SqliteReadPool,
+        read: impl FnOnce(&mut rusqlite::Rows<'_>) -> Result<R, AppError> + Send + 'static,
+    ) -> Result<R, AppError> {
+        let sql = self.build_sql(Backend::Sqlite, None);
+        let bindings = sqlite_bindings(&self.wheres)?;
+        workers
+            .read(move |conn| {
+                let mut stmt = conn.prepare_cached(&sql).map_err(sqlite_error)?;
+                let mut rows = stmt
+                    .query(rusqlite::params_from_iter(bindings.iter()))
+                    .map_err(sqlite_error)?;
+                read(&mut rows)
+            })
+            .await
     }
 
     /// Executes this query against an explicit pool. This is the preferred
@@ -456,81 +515,167 @@ where
     /// state, while `get()` remains compatible with existing models.
     pub async fn get_on(self, database: &AnyPool) -> Result<Vec<T>, AppError> {
         let sql = self.build_sql(backend(), None);
-        let combined = self.soft_delete_combined_wheres();
-        let wheres = combined.as_deref().unwrap_or(&self.wheres);
-        let query = bind_all(sqlx::query_as::<_, T>(&sql), wheres);
-        query
+        sqlx::query_as_with::<Any, T, _>(sqlx::AssertSqlSafe(sql), arguments::<Any>(&self.wheres)?)
             .fetch_all(database)
             .await
             .map_err(|e| AppError::Internal(Box::new(e)))
     }
 
-    // EXPERIMENTAL (benchmark prototype, not yet reviewed or decided on):
-    // identical to `get()` except it executes against
-    // `pool::sqlite_fast_pool()`'s concretely-typed `SqlitePool` directly
-    // when one exists, skipping `sqlx::Any`'s dynamic dispatch - measured
-    // at ~8% faster in isolation (see the `any-vs-concrete` scratchpad
-    // microbenchmark). Scoped deliberately narrow: `bind_all`/
-    // `bind_condition`/`bind_value` below are hardcoded to `sqlx::Any`
-    // throughout this file, so a query with any WHERE clause falls back
-    // to the normal `get()` path rather than duplicating all of that
-    // binding machinery for `Sqlite` too - only the zero-bind-value case
-    // (what `Post::all()` and this benchmark actually exercise) runs the
-    // fast path. A permanent version would need Sqlite-typed binding
-    // helpers to cover the general case.
+    /// Decode directly from native SQLite rows for models supporting both
+    /// row types. Scoped pools and non-SQLite connections retain normal routing.
     #[cfg(feature = "sqlite")]
     pub async fn get_sqlite_fast(self) -> Result<Vec<T>, AppError>
     where
         T: for<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow>,
     {
-        let Some(fast_pool) = crate::pool::sqlite_fast_pool() else {
-            return self.get().await;
-        };
-        let combined = self.soft_delete_combined_wheres();
-        let wheres = combined.as_deref().unwrap_or(&self.wheres);
-        if !wheres.is_empty() {
-            return self.get().await;
+        match crate::pool::sqlite_fast_pool() {
+            Some(pool) => self.sqlite_list(pool, |row| T::from_row(row)).await,
+            None => self.get_on(read_pool()?).await,
         }
-        let sql = self.build_sql(backend(), None);
-        sqlx::query_as::<_, T>(&sql)
-            .fetch_all(fast_pool)
-            .await
-            .map_err(|e| AppError::Internal(Box::new(e)))
     }
 
+    #[cfg(feature = "sqlite")]
+    async fn sqlite_list(
+        self,
+        pool: &sqlx::SqlitePool,
+        decode: fn(&sqlx::sqlite::SqliteRow) -> sqlx::Result<T>,
+    ) -> Result<Vec<T>, AppError> {
+        use futures_util::TryStreamExt;
+        // Keep native rows only for one batch. Holding every row alongside
+        // every model would double the live payload on large, unlimited lists.
+        const BATCH: usize = 128;
+        let sql = self.build_sql(Backend::Sqlite, None);
+        let args = arguments::<sqlx::Sqlite>(&self.wheres)?;
+        let mut batches = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch(pool)
+            .try_chunks(BATCH);
+        let mut models = Vec::new();
+        while let Some(rows) = batches
+            .try_next()
+            .await
+            .map_err(|e| AppError::Internal(Box::new(e.1)))?
+        {
+            models.reserve(rows.len());
+            for row in &rows {
+                models.push(decode(row).map_err(|e| AppError::Internal(Box::new(e)))?);
+            }
+        }
+        Ok(models)
+    }
+
+    /// Fetch one matching model, using a dedicated read worker for eligible
+    /// file-backed SQLite queries.
     pub async fn first(self) -> Result<Option<T>, AppError> {
+        #[cfg(feature = "sqlite")]
+        if let Some(workers) = crate::pool::sqlite_read_workers().await {
+            let sql = self.build_sql(Backend::Sqlite, Some(1));
+            let bindings = sqlite_bindings(&self.wheres)?;
+            if let Some(rows) = workers
+                .read(move |conn| crate::sqlite_reads::rows::fetch(conn, &sql, &bindings))
+                .await?
+            {
+                return rows.decode_first();
+            }
+        }
         self.first_on(read_pool()?).await
+    }
+
+    /// Fetch one model through a dedicated SQLite worker when available.
+    /// The decoder and scoped-pool behavior match `get_sqlite_decoded()`.
+    #[cfg(feature = "sqlite")]
+    pub async fn first_sqlite_decoded(
+        mut self,
+        mut decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<Option<T>, AppError>
+    where
+        T: 'static,
+    {
+        if let Some(workers) = crate::pool::sqlite_read_workers().await {
+            self.limit = Some(1);
+            return self
+                .with_worker_rows(workers, move |rows| {
+                    rows.next()
+                        .map_err(sqlite_error)?
+                        .map(&mut decode)
+                        .transpose()
+                        .map_err(sqlite_error)
+                })
+                .await;
+        }
+        self.first().await
     }
 
     pub async fn first_on(self, database: &AnyPool) -> Result<Option<T>, AppError> {
         let sql = self.build_sql(backend(), Some(1));
-        let combined = self.soft_delete_combined_wheres();
-        let wheres = combined.as_deref().unwrap_or(&self.wheres);
-        let query = bind_all(sqlx::query_as::<_, T>(&sql), wheres);
-        query
+        sqlx::query_as_with::<Any, T, _>(sqlx::AssertSqlSafe(sql), arguments::<Any>(&self.wheres)?)
             .fetch_optional(database)
             .await
             .map_err(|e| AppError::Internal(Box::new(e)))
     }
 
+    /// Count matching rows. Eligible file-backed SQLite queries execute the
+    /// aggregate on a dedicated read worker.
     pub async fn count(self) -> Result<i64, AppError> {
+        #[cfg(feature = "sqlite")]
+        if let Some(workers) = crate::pool::sqlite_read_workers().await {
+            let sql = self.build_count_sql(Backend::Sqlite);
+            let bindings = sqlite_bindings(&self.wheres)?;
+            return workers
+                .read(move |connection| {
+                    connection
+                        .prepare_cached(&sql)
+                        .and_then(|mut statement| {
+                            statement
+                                .query_row(rusqlite::params_from_iter(bindings), |row| row.get(0))
+                        })
+                        .map_err(sqlite_error)
+                })
+                .await;
+        }
         self.count_on(read_pool()?).await
     }
 
     pub async fn count_on(self, database: &AnyPool) -> Result<i64, AppError> {
         let sql = self.build_count_sql(backend());
-        let combined = self.soft_delete_combined_wheres();
-        let wheres = combined.as_deref().unwrap_or(&self.wheres);
-        let query = bind_all(sqlx::query_as::<_, (i64,)>(&sql), wheres);
-        query
-            .fetch_one(database)
-            .await
-            .map(|(count,)| count)
-            .map_err(|e| AppError::Internal(Box::new(e)))
+        sqlx::query_as_with::<Any, (i64,), _>(
+            sqlx::AssertSqlSafe(sql),
+            arguments::<Any>(&self.wheres)?,
+        )
+        .fetch_one(database)
+        .await
+        .map(|(count,)| count)
+        .map_err(|e| AppError::Internal(Box::new(e)))
     }
 
+    /// Check whether any row matches the filters without decoding a model.
     pub async fn exists(self) -> Result<bool, AppError> {
-        Ok(self.first().await?.is_some())
+        #[cfg(feature = "sqlite")]
+        if let Some(workers) = crate::pool::sqlite_read_workers().await {
+            let sql = self.build_exists_sql(Backend::Sqlite);
+            let bindings = sqlite_bindings(&self.wheres)?;
+            return workers
+                .read(move |connection| {
+                    connection
+                        .prepare_cached(&sql)
+                        .and_then(|mut statement| {
+                            statement.query_row(rusqlite::params_from_iter(bindings), |row| {
+                                row.get::<_, bool>(0)
+                            })
+                        })
+                        .map_err(sqlite_error)
+                })
+                .await;
+        }
+        let sql = self.build_exists_sql(backend());
+        // Use a numeric result for consistent decoding across the Any drivers.
+        sqlx::query_scalar_with::<Any, i32, _>(
+            sqlx::AssertSqlSafe(sql),
+            arguments::<Any>(&self.wheres)?,
+        )
+        .fetch_one(read_pool()?)
+        .await
+        .map(|exists| exists != 0)
+        .map_err(|e| AppError::Internal(Box::new(e)))
     }
 
     /// `backend` is passed in explicitly (rather than read from the
@@ -542,20 +687,7 @@ where
     /// `count_on` above) still resolves it from the same global `backend()`
     /// every other framework crate already reads.
     fn build_sql(&self, backend: Backend, first_limit: Option<i64>) -> String {
-        // Every identifier here is quoted (`"..."`) - `self.table` and each
-        // `column` are always `&'static str` constants generated by
-        // `#[derive(Model)]` from a table/field name, never runtime data,
-        // so quoting is about not colliding with a SQL reserved keyword
-        // (a field named `order`, say), not about injection.
-        let mut sql = format!("SELECT * FROM \"{}\"", self.table);
-
-        let combined = self.soft_delete_combined_wheres();
-        let wheres = combined.as_deref().unwrap_or(&self.wheres);
-        if !wheres.is_empty() {
-            let mut next_placeholder = 1usize;
-            sql.push_str(" WHERE ");
-            sql.push_str(&render_wheres(wheres, backend, &mut next_placeholder));
-        }
+        let mut sql = self.build_select_sql(backend, "*");
 
         if !self.order_by.is_empty() {
             let parts: Vec<String> = self
@@ -580,7 +712,17 @@ where
     }
 
     fn build_count_sql(&self, backend: Backend) -> String {
-        let mut sql = format!("SELECT COUNT(*) FROM \"{}\"", self.table);
+        self.build_select_sql(backend, "COUNT(*)")
+    }
+
+    fn build_exists_sql(&self, backend: Backend) -> String {
+        let query = self.build_select_sql(backend, "1");
+        format!("SELECT CASE WHEN EXISTS ({query}) THEN 1 ELSE 0 END")
+    }
+
+    fn build_select_sql(&self, backend: Backend, selection: &'static str) -> String {
+        // Quote the table and column names so they can include SQL keywords.
+        let mut sql = format!("SELECT {selection} FROM \"{}\"", self.table);
         let combined = self.soft_delete_combined_wheres();
         let wheres = combined.as_deref().unwrap_or(&self.wheres);
         if !wheres.is_empty() {
@@ -694,7 +836,7 @@ fn render_wheres(
 }
 
 /// Renders one condition's SQL fragment (no values - those are bound
-/// separately by `bind_all`, in the same left-to-right order this
+/// separately by `visit_binds`, in the same left-to-right order this
 /// function's placeholders appear in - bind order is positional, so it
 /// doesn't matter whether the SQL text says `?` or `$3`).
 fn render_condition(
@@ -753,53 +895,69 @@ fn render_condition(
     }
 }
 
-fn bind_all<'q, T>(
-    mut query: QueryAs<'q, Any, T, AnyArguments<'q>>,
-    wheres: &'q [(Conj, Condition)],
-) -> QueryAs<'q, Any, T, AnyArguments<'q>> {
-    for (_, condition) in wheres {
-        query = bind_condition(query, condition);
-    }
-    query
+/// Walk the same order as render_wheres. Implicit soft delete predicates
+/// use IS NULL / IS NOT NULL and contribute no bind parameters.
+fn arguments<'q, DB: Database>(wheres: &'q [(Conj, Condition)]) -> Result<DB::Arguments, AppError>
+where
+    &'q str: Type<DB> + Encode<'q, DB>,
+    i64: Type<DB> + Encode<'q, DB>,
+    bool: Type<DB> + Encode<'q, DB>,
+{
+    let mut args = DB::Arguments::default();
+    visit_binds(wheres, &mut |value| {
+        match value {
+            BindValue::Text(s) => args.add(s.as_str()),
+            BindValue::Int(i) => args.add(*i),
+            BindValue::Bool(b) => args.add(*b),
+        }
+        .map_err(AppError::Internal)
+    })?;
+    Ok(args)
 }
 
-/// Recurses into `Group`/`InQuery` in the same left-to-right order
-/// `render_condition`/`render_wheres` render them, so bind order (purely
-/// positional - `sqlx` doesn't care whether the SQL text said `?` or
-/// `$3`) always lines up with the placeholders those functions emitted.
-fn bind_condition<'q, T>(
-    mut query: QueryAs<'q, Any, T, AnyArguments<'q>>,
-    condition: &'q Condition,
-) -> QueryAs<'q, Any, T, AnyArguments<'q>> {
-    match condition {
-        Condition::Eq(_, value) | Condition::Op(_, _, value) => {
-            query = bind_value(query, value);
-        }
-        Condition::In(_, values) => {
-            for value in values {
-                query = bind_value(query, value);
+#[cfg(feature = "sqlite")]
+fn sqlite_bindings(wheres: &[(Conj, Condition)]) -> Result<Vec<rusqlite::types::Value>, AppError> {
+    use rusqlite::types::Value;
+
+    let mut bindings = Vec::new();
+    visit_binds(wheres, &mut |value| {
+        bindings.push(match value {
+            BindValue::Text(v) => Value::Text(v.clone()),
+            BindValue::Int(v) => Value::Integer(*v),
+            BindValue::Bool(v) => Value::Integer(i64::from(*v)),
+        });
+        Ok(())
+    })?;
+    Ok(bindings)
+}
+
+#[cfg(feature = "sqlite")]
+fn sqlite_error(error: rusqlite::Error) -> AppError {
+    AppError::Internal(Box::new(error))
+}
+
+fn visit_binds<'q>(
+    wheres: &'q [(Conj, Condition)],
+    bind: &mut impl FnMut(&'q BindValue) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    for (_, condition) in wheres {
+        match condition {
+            Condition::Eq(_, value) | Condition::Op(_, _, value) => bind(value)?,
+            Condition::In(_, values) => {
+                for value in values {
+                    bind(value)?;
+                }
+            }
+            Condition::Null(_) | Condition::NotNull(_) => {}
+            Condition::Group(inner)
+            | Condition::InQuery {
+                sub_wheres: inner, ..
+            } => {
+                visit_binds(inner, bind)?;
             }
         }
-        Condition::Null(_) | Condition::NotNull(_) => {}
-        Condition::Group(inner) => {
-            query = bind_all(query, inner);
-        }
-        Condition::InQuery { sub_wheres, .. } => {
-            query = bind_all(query, sub_wheres);
-        }
     }
-    query
-}
-
-fn bind_value<'q, T>(
-    query: QueryAs<'q, Any, T, AnyArguments<'q>>,
-    value: &'q BindValue,
-) -> QueryAs<'q, Any, T, AnyArguments<'q>> {
-    match value {
-        BindValue::Text(s) => query.bind(s),
-        BindValue::Int(i) => query.bind(i),
-        BindValue::Bool(b) => query.bind(b),
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -942,6 +1100,19 @@ mod tests {
         assert_eq!(
             qb.build_count_sql(Backend::Postgres),
             "SELECT COUNT(*) FROM \"posts\" WHERE \"title\" = $1"
+        );
+    }
+
+    #[test]
+    fn build_exists_sql_keeps_filters_and_ignores_limit_and_order() {
+        let qb: QueryBuilder<Dummy> = QueryBuilder::new("posts")
+            .__with_soft_delete_column("deleted_at")
+            .where_eq("title", "hi")
+            .latest("id")
+            .limit(0);
+        assert_eq!(
+            qb.build_exists_sql(Backend::Postgres),
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM \"posts\" WHERE \"deleted_at\" IS NULL AND \"title\" = $1) THEN 1 ELSE 0 END"
         );
     }
 

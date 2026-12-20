@@ -44,7 +44,7 @@ async fn claim_next(pool: &AnyPool) -> Result<Option<ClaimedJob>, AppError> {
         "UPDATE jobs SET reserved_at = NULL WHERE reserved_at < {}",
         larust_orm::placeholder(backend, 1)
     );
-    sqlx::query(&release_stale_sql)
+    sqlx::query(sqlx::AssertSqlSafe(release_stale_sql))
         .bind(now - JOB_LEASE_TIMEOUT_SECS)
         .execute(pool)
         .await
@@ -54,7 +54,7 @@ async fn claim_next(pool: &AnyPool) -> Result<Option<ClaimedJob>, AppError> {
         "SELECT id FROM jobs WHERE reserved_at IS NULL AND available_at <= {} ORDER BY id LIMIT 1",
         larust_orm::placeholder(backend, 1)
     );
-    let candidate: Option<(i64,)> = sqlx::query_as(&select_candidate_sql)
+    let candidate: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(select_candidate_sql))
         .bind(now)
         .fetch_optional(pool)
         .await
@@ -70,7 +70,7 @@ async fn claim_next(pool: &AnyPool) -> Result<Option<ClaimedJob>, AppError> {
         larust_orm::placeholder(backend, 1),
         larust_orm::placeholder(backend, 2),
     );
-    let claimed = sqlx::query(&claim_sql)
+    let claimed = sqlx::query(sqlx::AssertSqlSafe(claim_sql))
         .bind(now)
         .bind(id)
         .execute(pool)
@@ -88,11 +88,12 @@ async fn claim_next(pool: &AnyPool) -> Result<Option<ClaimedJob>, AppError> {
         "SELECT id, job_type, payload, attempts FROM jobs WHERE id = {}",
         larust_orm::placeholder(backend, 1)
     );
-    let row: Option<(i64, String, String, i64)> = sqlx::query_as(&select_claimed_sql)
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
+    let row: Option<(i64, String, String, i64)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(select_claimed_sql))
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|source| AppError::Internal(Box::new(source)))?;
 
     Ok(row.map(|(id, job_type, payload, attempts)| ClaimedJob {
         id,
@@ -111,7 +112,7 @@ async fn record_failure(pool: &AnyPool, job: &ClaimedJob, error: &str) -> Result
         larust_orm::placeholder(backend, 3),
         larust_orm::placeholder(backend, 4),
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(&job.job_type)
         .bind(&job.payload)
         .bind(error)
@@ -141,7 +142,7 @@ pub(crate) async fn prune_failed_jobs() -> Result<(), AppError> {
         "DELETE FROM failed_jobs WHERE failed_at <= {}",
         larust_orm::placeholder(larust_orm::backend(), 1)
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(cutoff)
         .execute(pool)
         .await
@@ -159,7 +160,7 @@ async fn release_for_retry(pool: &AnyPool, job: &ClaimedJob) -> Result<(), AppEr
         larust_orm::placeholder(backend, 1),
         larust_orm::placeholder(backend, 2),
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(now_unix_secs() + delay)
         .bind(job.id)
         .execute(pool)
@@ -192,7 +193,7 @@ async fn process_next(pool: &AnyPool, registry: &JobRegistry) -> Result<bool, Ap
 
     match result {
         Ok(()) => {
-            sqlx::query(&delete_job_sql)
+            sqlx::query(sqlx::AssertSqlSafe(delete_job_sql))
                 .bind(job.id)
                 .execute(pool)
                 .await
@@ -203,7 +204,7 @@ async fn process_next(pool: &AnyPool, registry: &JobRegistry) -> Result<bool, Ap
             if job.attempts >= MAX_ATTEMPTS {
                 tracing::error!(job_id = job.id, job_type = %job.job_type, attempts = job.attempts, %error, "job permanently failed");
                 record_failure(pool, &job, &error.to_string()).await?;
-                sqlx::query(&delete_job_sql)
+                sqlx::query(sqlx::AssertSqlSafe(delete_job_sql))
                     .bind(job.id)
                     .execute(pool)
                     .await

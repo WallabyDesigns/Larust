@@ -122,54 +122,20 @@ highlighting (directives, `{{ }}`/`{!! !!}` interpolation, `<Image>`/
 [`editors/vscode-larust/`](editors/vscode-larust/) for details and
 building from source.
 
-## Benchmark: Larust vs. Laravel Rust
+## Benchmark against Laravel Rust
 
-Laravel released an official Rust framework in beta on December 1, 2026
-(`laravel new --rust`, also built on Axum/Tokio/sqlx). On December 2, 2026 we
-built two minimal, equivalent apps - a `Post` model, a SQLite-backed `GET
-/posts` list endpoint, and a `POST /posts` create endpoint - and load-tested
-both with [`oha`](https://github.com/hatoo/oha) (`-z 15s -c 50`: 50
-concurrent connections sustained for 15 seconds), one phase at a time on the
-same machine. Both apps used release builds with matched `[profile.release]`
-settings (`lto = "thin"`, `strip = "symbols"`, `incremental = false`) and
-trimmed Cargo features (Laravel Rust's default `redis`/`sqs`/Postgres
-features dropped to just `database-sqlite`, matching Larust's own minimal
-default), seeded with 101 equal rows before each run.
+Both apps used their default ORM read paths to query and return 101
+SQLite posts on every request. Rates are median successful requests
+per second from three runs with 50 concurrent clients.
 
-Method: a bare `Post::query().get()` through each framework's own session-free API router,
-confirmed via SQL tracing to touch nothing but `SELECT * FROM posts` on
-either side.
+| Environment | Larust | Laravel Rust 0.2.0 |
+|---|---:|---:|
+| Windows | **50,149** | 6,571 |
+| Ubuntu under WSL2 | **34,161** | 4,830 |
 
-| Workload | Framework | Req/s | Avg latency | p99 | p99.9 | Errors |
-|---|---|---|---|---|---|---|
-| `GET /posts` (lean, 101 rows) | **Larust** | ~80,875 | 0.6 ms | - | - | 0 |
-| `GET /posts` (lean, 101 rows) | Laravel Rust | ~3,025 | 16.5 ms | - | - | 0 |
-| `POST /posts` (create) | **Larust** | 337 | 148.9 ms | 158.3 ms | 161.2 ms | 0 |
-| `POST /posts` (create) | Laravel Rust | 98 | 506.4 ms | 5.18 s | 7.59 s | 14 HTTP 500s + 50 client timeouts |
-
-Release-build binary size (matched profiles): **Larust 15.1 MiB** vs.
-Laravel Rust 31.0 MiB.
-
-**Caveats, read before drawing conclusions:**
-
-- Single machine, no process isolation, one 15-second run per phase - this is
-  directional, not a rigorous statistical benchmark.
-- Laravel Rust is a one-day-old public beta; Larust has had substantially
-  more tuning. This is not a maturity-matched comparison.
-- `GET /posts` above is a narrow, fully-verified result (no session/CSRF/
-  cache middleware on either side), not a full-app benchmark - a full-app
-  comparison would need its own matched methodology on both sides to mean
-  anything. See
-  [`benchmarks/posts-list-comparison/README.md`](benchmarks/posts-list-comparison/README.md)
-  for the full methodology and the source files needed to reproduce both
-  sides.
-- The `POST` gap traces to one concrete design choice, not a general speed
-  difference: under 50-way concurrent writes, Laravel Rust's SQLite pool
-  permits concurrent writer connections and hits SQLite's own single-writer
-  limit (`(code: 5) database is locked`) once its busy-timeout expires.
-  Larust's ORM pool uses a single dedicated SQLite writer connection
-  specifically to avoid this failure mode - the numbers above reflect that
-  one architectural decision, not a verdict on either framework overall.
+See the [benchmark README](benchmarks/README.md) for the full results,
+raw samples, and reproduction commands, including counts, indexed
+lookups, mixed reads and writes, and earlier database comparisons.
 
 ## Repository layout
 

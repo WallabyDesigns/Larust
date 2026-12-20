@@ -34,11 +34,12 @@ async fn validate_access_token(headers: &HeaderMap) -> Result<ValidatedToken, Ap
          FROM oauth_access_tokens WHERE token_hash = {}",
         larust_orm::placeholder(backend, 1)
     );
-    let row: Option<(String, Option<i64>, String, i64, i64, String)> = sqlx::query_as(&select_sql)
-        .bind(&token_hash)
-        .fetch_optional(pool)
-        .await
-        .map_err(|source| AppError::Internal(Box::new(source)))?;
+    let row: Option<(String, Option<i64>, String, i64, i64, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
+            .bind(&token_hash)
+            .fetch_optional(pool)
+            .await
+            .map_err(|source| AppError::Internal(Box::new(source)))?;
     let Some((client_id, user_id, scopes, revoked, expires_at, stored_hash)) = row else {
         return Err(unauthorized());
     };

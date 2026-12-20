@@ -26,3 +26,6 @@ pub use query_builder::{BindValue, Op, Order, QueryBuilder, SoftDeletes};
 pub use repository::AnyRepository;
 
 pub use sqlx;
+
+#[cfg(feature = "sqlite")]
+pub mod sqlite_reads;

@@ -108,7 +108,7 @@ async fn insert_code(
         larust_orm::placeholder(backend, 6),
         larust_orm::placeholder(backend, 7),
     );
-    sqlx::query(&insert_sql)
+    sqlx::query(sqlx::AssertSqlSafe(insert_sql))
         .bind(hash_secret(code))
         .bind(&request.client_id)
         .bind(request.user_id)

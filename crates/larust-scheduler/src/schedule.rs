@@ -301,7 +301,7 @@ async fn claim(task_name: &str, at: &Zoned) -> Result<bool, AppError> {
         larust_orm::placeholder(backend, 1),
         larust_orm::placeholder(backend, 2),
     );
-    sqlx::query(&prune_sql)
+    sqlx::query(sqlx::AssertSqlSafe(prune_sql))
         .bind(task_name)
         .bind(scheduled_for - LOCK_RETENTION_SECS)
         .execute(pool)
@@ -313,7 +313,7 @@ async fn claim(task_name: &str, at: &Zoned) -> Result<bool, AppError> {
         larust_orm::placeholder(backend, 1),
         larust_orm::placeholder(backend, 2),
     );
-    match sqlx::query(&claim_sql)
+    match sqlx::query(sqlx::AssertSqlSafe(claim_sql))
         .bind(task_name)
         .bind(scheduled_for)
         .execute(pool)

@@ -71,6 +71,9 @@ pub mod push_registry {
 }
 
 pub mod orm {
+    #[cfg(feature = "sqlite")]
+    pub use larust_orm::sqlite_reads;
+
     pub use larust_orm::{
         backend, connect, migrate, migrate_fresh, placeholder, pool, read_pool, sqlx, table_names,
         AnyRepository, Backend, BindValue, ConnectionConfig, DatabaseConnections, Driver, Factory,

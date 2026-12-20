@@ -71,6 +71,7 @@ tracing = { workspace = true }
 # `default-features = false` (see `scaffold.rs`) specifically to replace
 # this default with its one actually-chosen driver.
 default = ["sqlite"]
+sqlite-read-workers = ["sqlite"]
 # Each Cashier backend is its own independently-selectable feature (not a
 # bare `cashier` umbrella feature) - see `larust-cashier-stripe`'s own doc
 # comment for why (an app can enable more than one backend at once, and a

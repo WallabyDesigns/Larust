@@ -113,12 +113,154 @@ let popular_from_country = Post::query()
 | `.first()` | Runs the query, returns `Option<T>` |
 | `.paginate(per_page)` | `.get()` with a `LIMIT` applied |
 | `.count()` | `SELECT COUNT(*)` over the same `WHERE` clause |
-| `.exists()` | `true`/`false`, without fetching a row |
+| `.exists()` | Checks for a matching row with an SQL `EXISTS` expression |
 
-Every terminal method (`.get()`/`.first()`/`.count()`/`.exists()`) also
-has an `_on(&pool)` variant (`.get_on(&pool)`, etc.) for running against
-an explicit pool rather than the process-wide default - the mechanism
-[testing](../../testing) relies on for a fully isolated per-test database.
+Use `.get_on(&pool)`, `.first_on(&pool)` or `.count_on(&pool)` to supply
+an explicit pool. A [test transaction](../../testing) also overrides the
+default connection for the duration of its task.
+
+### SQLite reads
+
+When `get()` and `paginate(n)` fall back to the native SQLite SQLx pool,
+they fetch rows in batches of up to 128. The resulting vector still holds
+every matching model. Models that implement `FromRow<SqliteRow>` can use
+`.get_sqlite_fast()` to request native SQLx decoding directly. Filters
+remain bound parameters, and soft deletes and scoped pools still apply.
+
+`DB_SQLITE_READERS=5` sets the maximum connections **per read pool** at
+startup. Valid values range from 1 to 1024. It controls the generic pool
+for fallback and explicit queries, the lazy native SQLx pool, and the
+dedicated workers, which have a maximum of 32 connections.
+The single writer stays separate. MySQL and PostgreSQL ignore this setting.
+
+### Dedicated SQLite read workers
+
+Ordinary file-backed SQLite models use dedicated read workers by default
+for `get()`, `paginate()`, and `first()`, including `Model::find()`. Workers
+run a complete query and return its rows together. Larust decodes each
+model with its existing `FromRow<AnyRow>` implementation. Workers start
+on the first eligible read.
+They use `DB_SQLITE_READERS` up to 32 workers. Explicit or scoped pools,
+connection URLs with custom parameters, computed columns, and result sets
+that exceed the worker's 1 MiB buffer budget use the existing SQLx path.
+Eligible `count()` and `exists()` queries also use the workers. Each call
+runs a live query with the builder's filters and soft deletes.
+`exists()` reads a scalar and skips model decoding. Like `first()`, it
+checks for a match regardless of a previously set builder limit.
+`first_on(pool)`, `count_on(pool)`, scoped pools, and other backends use
+their existing SQLx connections.
+
+The SQLite feature also exposes `SqliteReadPool` for fixed, high-traffic
+queries that return a custom response. Open a single custom pool after
+the ORM has opened the database and configured WAL, and keep it in
+application state. The fastest posts benchmark serializes from borrowed
+SQLite rows within the worker, so it skips allocating model objects.
+
+For a hot model query, `get_sqlite_decoded` and `first_sqlite_decoded`
+accept a native SQLite row decoder. The decoder runs on the worker and
+returns only the finished models. It should match the model's existing
+`FromRow` behavior. If no worker is available, these methods use the
+normal ORM decoder. Access columns by name to keep the decoder
+independent of the table's column order.
+
+```rust
+let posts = Post::query()
+    .where_eq("user_id", user_id)
+    .oldest("id")
+    .limit(25)
+    .get_sqlite_decoded(|row| {
+        Ok(Post {
+            id: row.get("id")?,
+            user_id: row.get("user_id")?,
+            title: row.get("title")?,
+            content: row.get("content")?,
+        })
+    })
+    .await?;
+```
+
+For an endpoint that needs only a JSON list, use `get_sqlite_json` on
+the same query builder. Provide a nonnegative `limit`, and project each
+row into the public response shape using `JsonArray::push`. The returned
+bytes can be sent with `Content-Type: application/json`. If the method
+returns `None`, run the same query with `get()` and serialize the same
+projection. The projection controls which fields are exposed. It should
+include only fields intended for the API response.
+
+```rust
+use larust_support::AppError;
+
+let query = Post::query().where_eq("user_id", user_id).oldest("id").limit(25);
+let bytes = match query.get_sqlite_json(|row, output| {
+    let value = row.get_ref("title")
+        .map_err(|error| AppError::Internal(Box::new(error)))?;
+    let title = value.as_str()
+        .map_err(|error| AppError::Internal(Box::new(error)))?;
+    output.push(&title)
+}).await? {
+    Some(bytes) => bytes,
+    None => {
+        let posts = query.get().await?;
+        let titles: Vec<_> = posts.iter().map(|post| post.title.as_str()).collect();
+        serde_json::to_vec(&titles).map_err(|error| AppError::Internal(Box::new(error)))?
+    }
+};
+```
+
+```rust
+use larust_support::orm::sqlite_reads::SqliteReadPool;
+
+let readers = SqliteReadPool::open("database/database.sqlite", 5).await?;
+// In a request handler, use the pool from application state.
+let post_id = 42_i64;
+let title: String = readers.read(move |db| {
+    db.prepare_cached("SELECT title FROM posts WHERE id = ?1")
+        .and_then(|mut stmt| stmt.query_row([post_id], |row| row.get(0)))
+        .map_err(|err| larust_core::AppError::Internal(Box::new(err)))
+}).await?;
+```
+
+The pool uses a bounded queue and separate read-only connections. Use it
+for file-backed SQLite queries outside SQLx transactions. A worker sees
+committed changes and cannot read a transaction's uncommitted writes.
+This API runs the SQL you provide, so include any authorization and
+soft-delete predicates the endpoint needs. See the
+[throughput results](../../benchmarks/posts-list-comparison/matched/THROUGHPUT.md).
+
+### Upgrading an existing app
+
+SQLx 0.9.1 requires Rust 1.94 or newer. Use SQLx 0.9.1 for the app's
+direct dependency and keep the same driver features. The framework and
+app must use the same SQLx version for their model derives. While testing
+this checkout before release, generate apps with `xr new --workspace <larust-checkout>`
+so they resolve the local framework crates. Check `cargo tree -i libsqlite3-sys` for SQLite apps. This workspace
+uses 0.40.0. An old lockfile can retain an earlier engine. To match the
+tested engine run `cargo update -p libsqlite3-sys --precise 0.40.0` if the
+other dependencies permit it. SQLx 0.9 requires trusted SQL strings.
+Keep values in bind parameters and check dynamic identifiers before
+using `sqlx::AssertSqlSafe` for generated statements.
+
+### MySQL TINYINT columns
+
+SQLx 0.9.1's MySQL `Any` adapter cannot decode `TINYINT` columns,
+including MySQL's `BOOLEAN` alias for `TINYINT(1)`. Selecting such a
+column through the Larust ORM can fail before the model decodes. For
+existing schemas, project the column as `CAST(column_name AS SIGNED)`
+and decode it as `i64`. For new numeric fields, use a supported signed
+integer type such as `SMALLINT`. The MariaDB list benchmark uses
+`BIGINT` and `VARCHAR` columns.
+
+### Optional release build setting
+
+SQLite memory accounting remains enabled by default. To benchmark a release
+without it, set `XR_SQLITE_MEMSTATUS=false` in the shell before running
+`xr optimize` or `xr deploy` for a web application. The CLI passes
+`SQLITE_DEFAULT_MEMSTATUS=0` to bundled SQLite at compile time. This affects
+every SQLite connection in the binary and disables SQLite's memory statistics
+and soft and hard heap limits. Keep the default if you rely on those controls.
+Avoid setting the same option through `LIBSQLITE3_FLAGS`. Unset the variable
+and rebuild to restore the default. Debug builds and external SQLite
+libraries do not use this CLI setting.
 
 ### Why `where_in_query`, not a real `JOIN`
 

@@ -4,18 +4,8 @@
 //! Every other part of the SQL admin dashboard goes through these two
 //! functions rather than reimplementing either.
 //!
-//! **Why this needs a direct `sqlx-core` dependency.** The `sqlx` facade
-//! crate re-exports `AnyRow`/`AnyTypeInfoKind` but not `AnyColumn` or
-//! `AnyValueKind` - the two types a generic decoder actually needs to
-//! name (confirmed by grepping the whole `sqlx-0.8.6` source tree: zero
-//! hits for either). `sqlx-core` is added as a direct dependency,
-//! version-pinned to the exact same range as `sqlx` itself, so it
-//! resolves to the identical already-locked instance - not a second copy
-//! of the type. Both `AnyColumn`/`AnyValueKind` are `#[doc(hidden)]` in
-//! `sqlx-core`'s own re-export (semver-exempt, not part of sqlx's stable
-//! public API) - a future sqlx point release could restructure this
-//! without a semver bump; worth knowing if a version bump ever breaks
-//! this file specifically.
+//! SQLx exposes AnyValueKind through sqlx-core. Keep that dependency
+//! aligned with the facade when upgrading, including text and blob variants.
 
 use serde_json::Value as Json;
 use sqlx::any::AnyTypeInfoKind;
@@ -23,7 +13,7 @@ use sqlx::{Column, Row, ValueRef};
 use sqlx_core::any::AnyValueKind;
 
 /// Decodes an entire row into a `{column: value}` JSON object. `sqlx::Any`
-/// has already normalized every backend's native types into one of 9
+/// has already normalized every backend's native types into shared
 /// kinds by the time a row reaches here, so this needs no per-backend
 /// branching at all.
 pub fn row_to_json(row: &sqlx::any::AnyRow) -> Json {
@@ -38,7 +28,7 @@ pub fn row_to_json(row: &sqlx::any::AnyRow) -> Json {
     Json::Object(map)
 }
 
-fn any_value_kind_to_json(kind: AnyValueKind<'static>) -> Json {
+fn any_value_kind_to_json(kind: AnyValueKind) -> Json {
     match kind {
         AnyValueKind::Null(_) => Json::Null,
         AnyValueKind::Bool(b) => Json::Bool(b),
@@ -52,7 +42,8 @@ fn any_value_kind_to_json(kind: AnyValueKind<'static>) -> Json {
         // is the correct, safe degrade if some future column ever did.
         AnyValueKind::Real(f) => Json::from(f),
         AnyValueKind::Double(f) => Json::from(f),
-        AnyValueKind::Text(s) => Json::String(s.into_owned()),
+        AnyValueKind::Text(s) => Json::String(std::sync::Arc::unwrap_or_clone(s)),
+        AnyValueKind::TextSlice(s) => Json::String(s.to_string()),
         AnyValueKind::Blob(b) => Json::String(format!("<blob, {} bytes>", b.len())),
         // `AnyValueKind` is `#[non_exhaustive]` (a future sqlx release
         // could add a variant) - degrade to null rather than panic on a
@@ -77,7 +68,7 @@ fn any_value_kind_to_json(kind: AnyValueKind<'static>) -> Json {
 /// posting `true` for such a column must become `AnyValueKind::BigInt(1)`,
 /// not `AnyValueKind::Bool(true)` - binding the wrong kind against an
 /// `INTEGER` column is exactly the mistake this function exists to avoid.
-pub fn json_to_any_value(value: &Json, declared: AnyTypeInfoKind) -> AnyValueKind<'static> {
+pub fn json_to_any_value(value: &Json, declared: AnyTypeInfoKind) -> AnyValueKind {
     if value.is_null() {
         return AnyValueKind::Null(declared);
     }
@@ -137,11 +128,11 @@ fn json_as_string(value: &Json) -> String {
 /// read-side trait, not the write-side one) - so this can't be one
 /// generic `.bind()` call. Each arm unwraps to a concrete primitive and
 /// is its own monomorphized bind, mirroring `sqlx-core`'s own internal
-/// `AnyArguments::convert_to`, which does the identical thing.
+/// `AnyArguments::convert_into`, which does the identical thing.
 pub fn bind_any<'q>(
-    query: sqlx::query::Query<'q, sqlx::any::Any, sqlx::any::AnyArguments<'q>>,
-    value: AnyValueKind<'q>,
-) -> sqlx::query::Query<'q, sqlx::any::Any, sqlx::any::AnyArguments<'q>> {
+    query: sqlx::query::Query<'q, sqlx::any::Any, sqlx::any::AnyArguments>,
+    value: AnyValueKind,
+) -> sqlx::query::Query<'q, sqlx::any::Any, sqlx::any::AnyArguments> {
     match value {
         AnyValueKind::Null(AnyTypeInfoKind::Bool) => query.bind(Option::<bool>::None),
         AnyValueKind::Null(AnyTypeInfoKind::SmallInt) => query.bind(Option::<i16>::None),
@@ -159,8 +150,9 @@ pub fn bind_any<'q>(
         AnyValueKind::BigInt(n) => query.bind(n),
         AnyValueKind::Real(f) => query.bind(f),
         AnyValueKind::Double(f) => query.bind(f),
-        AnyValueKind::Text(s) => query.bind(s.into_owned()),
-        AnyValueKind::Blob(b) => query.bind(b.into_owned()),
+        AnyValueKind::Text(s) => query.bind(s),
+        AnyValueKind::TextSlice(s) => query.bind(s.to_string()),
+        AnyValueKind::Blob(b) => query.bind(b),
         // Same `#[non_exhaustive]` reasoning as `any_value_kind_to_json`
         // above - bind SQL NULL rather than panic on an unknown variant.
         other => {
@@ -208,7 +200,7 @@ mod tests {
     #[test]
     fn json_to_any_value_stringifies_anything_for_a_text_column() {
         match json_to_any_value(&Json::from(42), AnyTypeInfoKind::Text) {
-            AnyValueKind::Text(s) => assert_eq!(s, "42"),
+            AnyValueKind::Text(s) => assert_eq!(s.as_str(), "42"),
             other => panic!("expected Text, got {other:?}"),
         }
     }
@@ -228,7 +220,11 @@ mod tests {
             Json::from(7)
         );
         assert_eq!(
-            any_value_kind_to_json(AnyValueKind::Text("hi".into())),
+            any_value_kind_to_json(AnyValueKind::Text(String::from("hi").into())),
+            Json::String("hi".to_string())
+        );
+        assert_eq!(
+            any_value_kind_to_json(AnyValueKind::TextSlice("hi".into())),
             Json::String("hi".to_string())
         );
         assert_eq!(

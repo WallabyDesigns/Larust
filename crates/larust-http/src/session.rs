@@ -277,7 +277,7 @@ impl SessionStore for AnySessionStore {
             larust_orm::placeholder(backend, 1),
             larust_orm::placeholder(backend, 2),
         );
-        let row: Option<(String,)> = sqlx::query_as(&sql)
+        let row: Option<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(session_id.to_string())
             .bind(now_unix_secs())
             .fetch_optional(&self.pool)
@@ -292,7 +292,7 @@ impl SessionStore for AnySessionStore {
             "DELETE FROM sessions WHERE id = {}",
             larust_orm::placeholder(larust_orm::backend(), 1)
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(session_id.to_string())
             .execute(&self.pool)
             .await
@@ -308,7 +308,7 @@ impl ExpiredDeletion for AnySessionStore {
             "DELETE FROM sessions WHERE expiry_at <= {}",
             larust_orm::placeholder(larust_orm::backend(), 1)
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(now_unix_secs())
             .execute(&self.pool)
             .await
