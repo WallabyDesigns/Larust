@@ -224,11 +224,11 @@ async fn commit_group(conn: &mut AnyConnection, group: Vec<PendingInsert>) -> bo
     let mut completed = Vec::with_capacity(group.len());
     let mut pending = group.into_iter();
     let mut transaction_error = None;
-    while let Some(PendingInsert {
+    for PendingInsert {
         operation,
         reply,
         admission,
-    }) = pending.next()
+    } in pending.by_ref()
     {
         if reply.is_closed() {
             continue;
