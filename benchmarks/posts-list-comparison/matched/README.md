@@ -1,11 +1,14 @@
 # Matched API benchmarks against Laravel Rust
 
-These tests compare Larust with the SQLx 0.9.1 upgrade against Laravel
-Rust 0.2.0. Both used Rust 1.99.0, the system allocator, thin LTO, and
-stripped symbols on one Windows x64 machine with a Core i9-10900K. Server,
+See the [current default ORM results](../../README.md) for the latest
+SQLite comparison and reproduction commands.
+
+The archived SQLite tests below compare Larust after its SQLx 0.9.1
+upgrade with Laravel Rust 0.2.0. Both used Rust 1.99.0, the system allocator,
+thin LTO, and stripped symbols on one Windows x64 machine with a Core i9-10900K. Server,
 client, and database ran locally. Memstatus was enabled in both SQLite builds.
 
-## SQLite
+## Archived SQLite benchmarks
 
 The [standalone benchmark README](../../README.md) reports the current
 head-to-head Windows and WSL2 measurements. The
@@ -53,6 +56,9 @@ with only HTTP 200 responses. See the [relationship runs](related.jsonl).
 
 ### List size and peak memory
 
+This archived sweep predates Larust's default SQLite read workers. See
+the [current Windows list-size sweep](../../README.md#sqlite-list-size-on-windows).
+
 Three alternating three-second runs per size at 50 clients. The 25-row
 fixture lists a table containing 25 rows. The page test above reads the
 first 25 rows of a larger table. Peak working set measures the whole
@@ -84,21 +90,40 @@ diagnostics](READS.md) retain the raw runs and engine tests.
 
 ## PostgreSQL and MariaDB
 
-Three alternating five-second runs per app at 50 clients and a pool
-limit of ten connections. Both apps served the same 101 posts and
-10,177 bytes of JSON. All measured responses were HTTP 200.
+Five five-second runs per app on native Windows at 50 clients and a pool
+limit of ten connections. Both apps used their default ORM to serve the
+same 101 posts and 10,177 bytes of JSON. All measured responses were HTTP 200.
 
 | Database | Larust req/s | Laravel Rust req/s | Larust p99 ms | Laravel Rust p99 ms |
 |---|---:|---:|---:|---:|
-| PostgreSQL 17.12 | 16,400 | 26,418 | 3.49 | 2.39 |
-| MariaDB 10.4.32 | 15,390 | 24,151 | 4.00 | 2.58 |
+| PostgreSQL 17.12 | 30,569 | 26,822 | 1.94 | 2.31 |
+| MariaDB 10.4.32 | 26,983 | 23,830 | 2.32 | 2.70 |
 
 The MariaDB run exercised the MySQL driver with `BIGINT` and `VARCHAR`
-columns. Larust uses SQLx's generic Any driver for both server backends.
-Laravel Rust uses database-specific connections. The gap includes the
-whole HTTP request path, so this comparison does not isolate the driver
-and row-conversion cost. See the [PostgreSQL runs](postgres.jsonl) and
-[MariaDB runs](mariadb.jsonl).
+columns. Both ORMs use database-specific SQLx connections for these lists.
+The results include HTTP handling, database access, model decoding, and
+JSON serialization. See the
+[PostgreSQL runs](postgres-reads-pool-tuning.jsonl),
+[MariaDB runs](mariadb-reads-pool-tuning.jsonl),
+and [default single-row insert comparison](../../README.md#mariadb-and-postgresql).
+The [MariaDB group-commit comparison](../../README.md#mariadb-single-row-group-commit)
+reports opt-in results at 1, 5, 10, and 50 concurrent clients.
+
+### Native model decoding
+
+Larust's opt-in `#[native_server_reads]` decoder builds models directly from
+SQLx server rows. Each application returned the same JSON with 50 clients
+on native Windows. The runner used five four-second samples for 101 posts
+and three for 1,000 posts. All 48 samples had zero HTTP or transport errors.
+
+| Server | Posts | Larust native req/s | Larust default req/s | Laravel Rust req/s | Larust native p99 ms | Larust default p99 ms | Laravel Rust p99 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PostgreSQL 17.12 | 101 | 30,773 | 29,715 | 26,684 | 1.95 | 1.97 | 2.37 |
+| PostgreSQL 17.12 | 1,000 | 7,631 | 7,512 | 5,568 | 7.76 | 8.00 | 11.10 |
+| MariaDB 10.4.32 | 101 | 26,635 | 26,354 | 23,542 | 2.30 | 2.30 | 2.74 |
+| MariaDB 10.4.32 | 1,000 | 6,601 | 6,053 | 4,859 | 9.83 | 10.52 | 13.78 |
+
+[Raw native model decoding samples](native-server-reads.jsonl)
 
 ## Reproduce the current comparisons
 
@@ -138,10 +163,26 @@ Pass the directory containing the relevant tools. Rebuild both fixtures
 without `servers` when returning to the SQLite tests.
 
 ```sh
-cargo +1.99.0 build --release --locked --manifest-path larust/Cargo.toml --features servers
-cargo +1.99.0 build --release --locked --manifest-path laravel/Cargo.toml --features servers
-python -B servers.py postgres "C:/path/to/postgres/bin" local-pg.jsonl
-python -B servers.py mysql "C:/xampp/mysql/bin" local-maria.jsonl
+cargo +1.99.0 build --release --locked --manifest-path larust/Cargo.toml --features head-to-head,servers
+cargo +1.99.0 build --release --locked --manifest-path laravel/Cargo.toml --features head-to-head,servers
+python -B servers.py postgres "C:/path/to/postgres/bin" local-pg.jsonl --rounds 5
+python -B servers.py mysql "C:/xampp/mysql/bin" local-maria.jsonl --rounds 5
+```
+
+For the decoder comparison, build both fixtures into the same target
+directory. Save the default Larust executable before enabling the native
+decoder in the Larust fixture. Use `mysql` with the MariaDB tools directory
+for the MariaDB samples. These commands use a shell such as Git Bash.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/native-server-reads"
+export BENCH_TARGET_DIR="$CARGO_TARGET_DIR"
+cargo +1.99.0 build --release --locked --manifest-path larust/Cargo.toml --features head-to-head,servers
+cargo +1.99.0 build --release --locked --manifest-path laravel/Cargo.toml --features head-to-head,servers
+cp "$CARGO_TARGET_DIR/release/bench-larust.exe" "$CARGO_TARGET_DIR/release/bench-larust-baseline.exe"
+cargo +1.99.0 build --release --locked --manifest-path larust/Cargo.toml --features head-to-head,native-server-reads
+python -B servers.py postgres "C:/path/to/postgres/bin" local-pg-native-101.jsonl --larust-baseline --rows 101 --rounds 5 --seconds 4
+python -B servers.py postgres "C:/path/to/postgres/bin" local-pg-native-1000.jsonl --larust-baseline --rows 1000 --rounds 3 --seconds 4
 ```
 
 ## Pre-upgrade results on 2026-12-18

@@ -55,8 +55,8 @@ sqlite = [
     "dep:sqlx-core", "dep:serde", "dep:serde_json",
 ]
 sqlite-read-workers = ["sqlite"]
-mysql = ["sqlx/mysql"]
-postgres = ["sqlx/postgres"]
+mysql = ["sqlx/mysql", "dep:futures-util", "dep:sqlx-core"]
+postgres = ["sqlx/postgres", "dep:futures-util", "dep:sqlx-core"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

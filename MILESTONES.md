@@ -11,6 +11,62 @@ organic, feedback-driven expansion on that base.
 
 ## Pending review
 
+**MySQL and MariaDB short-burst group commits.** A partial burst can
+wait up to 1 ms for a group of five creates. The [matched MariaDB run](benchmarks/README.md#mariadb-short-burst-tuning)
+raised five-client grouped throughput from 279 to 430 requests/s.
+
+**Adaptive SQLite group commits.** `DB_SQLITE_GROUP_COMMIT=adaptive`
+sends isolated model creates directly to the writer and batches queued
+creates when writes overlap. Grouped callers receive their models after
+the shared transaction commits. In the [Windows benchmark](benchmarks/README.md#adaptive-sqlite-single-row-inserts-on-windows),
+adaptive mode cut Larust's five-client p99 from 23.42 ms to 9.50 ms.
+
+**Native server model decoding.** The opt-in `#[native_server_reads]`
+attribute generates MySQL and PostgreSQL list decoders that resolve
+column positions once per result and build models directly from driver
+rows. Models using custom row mapping keep their existing decoder.
+The [server list benchmark](benchmarks/posts-list-comparison/matched/README.md#native-model-decoding)
+measured a 9% throughput gain on MariaDB's 1,000-post list.
+
+**MySQL and MariaDB group commits.** `DB_MYSQL_GROUP_COMMIT=true` lets
+concurrent model creates share a transaction on InnoDB. Savepoints isolate
+individual insert failures, and callers receive their models after commit.
+In the [MariaDB benchmark](benchmarks/README.md#mariadb-single-row-group-commit),
+the opt-in path reached 1,561 single-row requests/s at 50 clients and
+reduced throughput at five clients.
+
+**Adaptive MySQL and MariaDB group commits.** The opt-in `adaptive` mode
+uses direct inserts until concurrent model creates fill the writer pool,
+then groups queued creates until the backlog drains. The [MariaDB benchmark](benchmarks/README.md#mariadb-adaptive-group-commit)
+measured 324 requests/s at five clients and 1,510 at 50 clients.
+
+**PostgreSQL and MySQL model lists.** The default ORM reuses native
+server connections after complete `SELECT` responses and reuses row
+buffers across the result. Existing `FromRow<AnyRow>` implementations,
+pool overrides, and explicit pool calls continue to work. List decoding
+uses the first row's column types across the result, and applications can
+cap or disable the native list pool with `DB_SERVER_READERS`.
+
+**PostgreSQL and MySQL round trips.** The server pools check
+connections after 30 seconds of idle time. MySQL and MariaDB model
+creation use the generated ID from the insert response when available
+and fetch the saved row on the same connection. The [matched benchmarks](benchmarks/README.md#mariadb-and-postgresql)
+cover the 101-post ORM list and single-row inserts on both servers.
+
+**SQLite group commits.** An opt-in model writer groups queued creates on
+the existing SQLite writer. Savepoints isolate individual insert failures,
+and callers receive their models after commit.
+
+**SQLite returning inserts and transactional model batches.**
+`INSERT ... RETURNING` is the default SQLite model create path.
+`Model::create_many()` commits a batch together and returns models in
+input order. `#[sqlite_read_after_insert]` reads values set by triggers.
+
+**SQLite list decoding and insert round trips.** Default ORM reads
+buffer result text together and reuse decoder storage. Model creation uses
+the SQLite driver's insert ID when available, then reads the saved row
+on the same writer connection so triggers can still update its fields.
+
 **SQLite point reads and scalar existence checks.** Eligible `first()`
 and generated `Model::find()` calls use the SQLite read workers with the
 existing model decoder. `exists()` uses an SQL scalar on every backend.

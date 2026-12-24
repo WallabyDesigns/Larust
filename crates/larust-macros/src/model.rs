@@ -25,6 +25,50 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         ));
     };
 
+    let native_server_decoder = if let Some(attr) = input
+        .attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("native_server_reads"))
+    {
+        if !matches!(attr.meta, syn::Meta::Path(_)) {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "use #[native_server_reads] without arguments",
+            ));
+        }
+        if let Some(attr) = input
+            .attrs
+            .iter()
+            .chain(fields.named.iter().flat_map(|field| &field.attrs))
+            .find(|attr| attr.path().is_ident("sqlx"))
+        {
+            return Err(syn::Error::new_spanned(attr, "#[native_server_reads] uses field names and cannot be combined with #[sqlx(...)] row mapping attributes"));
+        }
+        let names = fields
+            .named
+            .iter()
+            .map(|field| field_name_str(field.ident.as_ref().unwrap()));
+        let mysql_values = fields
+            .named
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                let ident = field.ident.as_ref().unwrap();
+                quote! { #ident: ::larust_support::orm::sqlx::Row::try_get(row, ordinals[#index])? }
+            })
+            .collect::<Vec<_>>();
+        let postgres_values = &mysql_values;
+        quote! {
+            const COLUMNS: &[&str] = &[#(#names),*];
+            let query = ::larust_support::orm::__larust_mysql_model_decoder!(query, COLUMNS,
+                |row, ordinals| Ok(Self { #(#mysql_values),* }));
+            let query = ::larust_support::orm::__larust_postgres_model_decoder!(query, COLUMNS,
+                |row, ordinals| Ok(Self { #(#postgres_values),* }));
+        }
+    } else {
+        TokenStream::new()
+    };
+
     // `#[timestamps]` - Laravel's `$table->timestamps()` +  Eloquent's
     // default auto-touch behavior, ported as a single opt-in struct
     // attribute rather than name-sniffing every struct for a
@@ -37,6 +81,10 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     // `updated_at INTEGER` for a ported `$table->timestamps()` - this is
     // the other half that was missing.
     let has_timestamps = has_timestamps_attr(&input);
+    let sqlite_read_after_insert = input
+        .attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("sqlite_read_after_insert"));
     // `#[soft_deletes]` - see `soft_delete.rs`'s own module doc comment.
     let has_soft_deletes = soft_delete::has_soft_deletes_attr(&input);
     // `#[observe(...)]` - see `observe.rs`'s own module doc comment.
@@ -149,6 +197,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let insert_binds = insertable
         .iter()
         .map(|(ident, _)| quote! { .bind(data.#ident) });
+    let insert_binds_sqlite_returning = insert_binds.clone();
     // `created_at`/`updated_at` (under `#[timestamps]`) are appended after
     // every caller-supplied column, never part of `insertable` itself -
     // both always bound to the same `__larust_now` value, computed once
@@ -192,16 +241,8 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     } else {
         quote! {}
     };
-    // Two backend-specific forms for the "insert every column at its
-    // default" (no `insertable` fields) case only - SQLite's `DEFAULT
-    // VALUES` clause has no MySQL equivalent; MySQL's own way to say the
-    // same thing is an explicitly empty column/value list. Neither form
-    // uses `RETURNING` (MySQL supports it for none of the standard
-    // engines) - `create()`'s generated body below instead reads the new
-    // row's id off the `INSERT`'s own `AnyQueryResult::last_insert_id()`
-    // (populated by both the SQLite and MySQL drivers under `Any`) and
-    // fetches the full row back with a follow-up `SELECT ... WHERE pk =
-    // ?`, portable across both backends with no branching needed there.
+    // SQLite and MySQL use different syntax for an insert with no fields.
+    // These forms also serve SQLite's explicit saved-row lookup path.
     let (insert_sql_sqlite, insert_sql_mysql) = if insert_column_names.is_empty() {
         (
             format!("INSERT INTO \"{table}\" DEFAULT VALUES"),
@@ -243,6 +284,14 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         format!(
             "INSERT INTO \"{table}\" ({insert_columns}) VALUES ({insert_placeholders}) RETURNING *"
         )
+    };
+    let insert_sql_sqlite_returning = format!("{insert_sql_sqlite} RETURNING *");
+    let returning_insert_sql = if sqlite_read_after_insert {
+        quote! {}
+    } else {
+        quote! {
+            ::larust_support::orm::Backend::Sqlite => Some(#insert_sql_sqlite_returning),
+        }
     };
 
     let select_by_pk_sql = format!("SELECT * FROM \"{table}\" WHERE \"{pk_name}\" = ?");
@@ -339,6 +388,14 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     };
     let created_stmt = match &observers.created {
         Some(hook) => quote! { #hook(&__larust_created).await?; },
+        None => quote! {},
+    };
+    let batch_created_stmt = match &observers.created {
+        Some(hook) => quote! {
+            for record in &created {
+                #hook(record).await?;
+            }
+        },
         None => quote! {},
     };
     let updating_expr = match &observers.updating {
@@ -504,7 +561,9 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             pub const TABLE: &'static str = #table;
 
             pub fn query() -> ::larust_support::orm::QueryBuilder<Self> {
-                ::larust_support::orm::QueryBuilder::new(Self::TABLE) #soft_delete_query_call
+                let query = ::larust_support::orm::QueryBuilder::new(Self::TABLE) #soft_delete_query_call;
+                #native_server_decoder
+                query
             }
 
             pub async fn all() -> ::std::result::Result<::std::vec::Vec<Self>, ::larust_support::AppError> {
@@ -521,70 +580,109 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 data: #new_struct_ident,
             ) -> ::std::result::Result<Self, ::larust_support::AppError> {
                 let data = #creating_expr;
-                #now_decl
-                // Postgres has neither `last_insert_rowid()` nor
-                // `LAST_INSERT_ID()` - its own idiomatic way to get a
-                // just-inserted row back is `INSERT ... RETURNING *`
-                // directly, one statement instead of the acquire-insert-
-                // select-id-select-row dance the other two backends need
-                // below, and with no connection-affinity concern to manage
-                // (a single statement, run directly on the pool).
-                if ::larust_support::orm::backend() == ::larust_support::orm::Backend::Postgres {
-                    let __larust_created = ::larust_support::orm::sqlx::query_as::<_, Self>(#insert_sql_postgres)
-                        #(#insert_binds_postgres)*
-                        #timestamp_insert_binds
-                        .fetch_one(::larust_support::orm::pool()?)
+                let __larust_created = if ::larust_support::orm::__group_insert_enabled() {
+                    ::larust_support::orm::__insert_model(move |conn| {
+                        ::std::boxed::Box::pin(Self::__larust_insert_model(data, conn))
+                    }).await?
+                } else {
+                    let mut conn = ::larust_support::orm::pool()?
+                        .acquire()
                         .await
                         .map_err(|e| ::larust_support::AppError::Internal(::std::boxed::Box::new(e)))?;
-                    #created_stmt
-                    return ::std::result::Result::Ok(__larust_created);
-                }
-
-                let __larust_insert_sql = match ::larust_support::orm::backend() {
-                    ::larust_support::orm::Backend::Sqlite => #insert_sql_sqlite,
-                    ::larust_support::orm::Backend::MySql => #insert_sql_mysql,
-                    ::larust_support::orm::Backend::Postgres => ::std::unreachable!(),
+                    Self::__larust_insert_model(data, &mut conn).await?
                 };
-                // `AnyQueryResult::last_insert_id()` looks like the obvious
-                // way to get the new row's id, but `sqlx-sqlite`'s own
-                // `Any`-driver adapter hardcodes it to `None` unconditionally
-                // (confirmed by reading its source - MySQL's adapter *does*
-                // populate it, so this asymmetry is SQLite-specific) - so a
-                // portable `SELECT last_insert_rowid()`/`SELECT
-                // LAST_INSERT_ID()` follow-up query is used instead, which
-                // works through `Any` on both backends. That value is
-                // connection-local session state, not something a query
-                // result carries - so the `INSERT` and this follow-up
-                // `SELECT` must run on the *same* acquired connection, not
-                // just "the pool" (two separate `pool`-level calls aren't
-                // guaranteed to land on the same physical connection).
-                let mut __larust_conn = ::larust_support::orm::pool()?
-                    .acquire()
+                #created_stmt
+                ::std::result::Result::Ok(__larust_created)
+            }
+
+            /// Insert all records in one transaction and return them in input order.
+            /// Runs creating observers before the transaction and created observers
+            /// after the commit. A created observer error is reported after the rows
+            /// have committed, just as it is for a single create.
+            pub async fn create_many(
+                records: ::std::vec::Vec<#new_struct_ident>,
+            ) -> ::std::result::Result<::std::vec::Vec<Self>, ::larust_support::AppError> {
+                if records.is_empty() {
+                    return Ok(::std::vec::Vec::new());
+                }
+                let mut prepared = ::std::vec::Vec::with_capacity(records.len());
+                for data in records {
+                    prepared.push(#creating_expr);
+                }
+                let mut tx = ::larust_support::orm::pool()?
+                    .begin()
                     .await
                     .map_err(|e| ::larust_support::AppError::Internal(::std::boxed::Box::new(e)))?;
-                ::larust_support::orm::sqlx::query(__larust_insert_sql)
+                let mut created = ::std::vec::Vec::with_capacity(prepared.len());
+                for data in prepared {
+                    created.push(Self::__larust_insert_model(data, &mut tx).await?);
+                }
+                tx.commit().await
+                    .map_err(|e| ::larust_support::AppError::Internal(::std::boxed::Box::new(e)))?;
+                #batch_created_stmt
+                Ok(created)
+            }
+
+            async fn __larust_insert_model(
+                data: #new_struct_ident,
+                __larust_conn: &mut ::larust_support::orm::sqlx::AnyConnection,
+            ) -> ::std::result::Result<Self, ::larust_support::AppError> {
+                #now_decl
+                let backend = ::larust_support::orm::backend();
+                if backend == ::larust_support::orm::Backend::Postgres {
+                    return ::larust_support::orm::sqlx::query_as::<_, Self>(#insert_sql_postgres)
+                        #(#insert_binds_postgres)*
+                        #timestamp_insert_binds
+                        .fetch_one(&mut *__larust_conn)
+                        .await
+                        .map_err(|e| ::larust_support::AppError::Internal(::std::boxed::Box::new(e)));
+                }
+
+                let returning_sql: Option<&str> = match backend {
+                    #returning_insert_sql
+                    _ => None,
+                };
+                if let Some(sql) = returning_sql {
+                    // Drain the statement before decoding and reporting success.
+                    let rows = ::larust_support::orm::sqlx::query(sql)
+                        #(#insert_binds_sqlite_returning)*
+                        #timestamp_insert_binds
+                        .fetch_all(&mut *__larust_conn)
+                        .await
+                        .map_err(|e| ::larust_support::AppError::Internal(::std::boxed::Box::new(e)))?;
+                    let row = rows.first().ok_or_else(|| ::larust_support::AppError::Internal(
+                        ::std::boxed::Box::new(::larust_support::orm::sqlx::Error::RowNotFound)
+                    ))?;
+                    return <Self as ::larust_support::orm::sqlx::FromRow<_>>::from_row(row)
+                        .map_err(|e| ::larust_support::AppError::Internal(::std::boxed::Box::new(e)));
+                }
+
+                let (__larust_insert_sql, __larust_last_id_sql) = match backend {
+                    ::larust_support::orm::Backend::Sqlite => (#insert_sql_sqlite, "SELECT last_insert_rowid()"),
+                    ::larust_support::orm::Backend::MySql => (#insert_sql_mysql, "SELECT LAST_INSERT_ID()"),
+                    ::larust_support::orm::Backend::Postgres => ::std::unreachable!(),
+                };
+                let __larust_insert = ::larust_support::orm::sqlx::query(__larust_insert_sql)
                     #(#insert_binds)*
                     #timestamp_insert_binds
                     .execute(&mut *__larust_conn)
                     .await
                     .map_err(|e| ::larust_support::AppError::Internal(::std::boxed::Box::new(e)))?;
-                let __larust_last_id_sql = match ::larust_support::orm::backend() {
-                    ::larust_support::orm::Backend::Sqlite => "SELECT last_insert_rowid()",
-                    ::larust_support::orm::Backend::MySql => "SELECT LAST_INSERT_ID()",
-                    ::larust_support::orm::Backend::Postgres => ::std::unreachable!(),
-                };
-                let (__larust_id,): (i64,) =
-                    ::larust_support::orm::sqlx::query_as(__larust_last_id_sql)
+                // SQLite omits rowid 0 and MySQL reports 0 when the driver
+                // has no generated ID. These cases retain the existing
+                // session-level lookup on the insert's connection.
+                let __larust_id = match __larust_insert.last_insert_id() {
+                    Some(id) if id != 0 => id,
+                    _ => ::larust_support::orm::sqlx::query_scalar::<_, i64>(__larust_last_id_sql)
                         .fetch_one(&mut *__larust_conn)
                         .await
-                        .map_err(|e| ::larust_support::AppError::Internal(::std::boxed::Box::new(e)))?;
-                let __larust_created = ::larust_support::orm::sqlx::query_as::<_, Self>(#select_by_pk_sql)
+                        .map_err(|e| ::larust_support::AppError::Internal(::std::boxed::Box::new(e)))?,
+                };
+                ::larust_support::orm::sqlx::query_as::<_, Self>(#select_by_pk_sql)
                     .bind(__larust_id)
                     .fetch_one(&mut *__larust_conn)
                     .await
-                    .map_err(|e| ::larust_support::AppError::Internal(::std::boxed::Box::new(e)))?;
-                #created_stmt
-                ::std::result::Result::Ok(__larust_created)
+                    .map_err(|e| ::larust_support::AppError::Internal(::std::boxed::Box::new(e)))
             }
 
             pub async fn update(

@@ -1,0 +1,6 @@
+{"readback": false, "clients": 5, "round": 1, "seconds": 5.011961936950684, "committed": 1608, "rows_per_second": 320.8324445054185}
+{"readback": true, "clients": 5, "round": 1, "seconds": 5.014621019363403, "committed": 1631, "rows_per_second": 325.24890588981185}
+{"readback": true, "clients": 5, "round": 2, "seconds": 5.013658046722412, "committed": 1627, "rows_per_second": 324.51355573873286}
+{"readback": false, "clients": 5, "round": 2, "seconds": 5.0097339153289795, "committed": 1606, "rows_per_second": 320.57590825051574}
+{"readback": false, "clients": 5, "round": 3, "seconds": 5.011853933334351, "committed": 1624, "rows_per_second": 324.031789753211}
+{"readback": true, "clients": 5, "round": 3, "seconds": 5.010369062423706, "committed": 1623, "rows_per_second": 323.9282335850312}

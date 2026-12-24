@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "larust-auth"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "argon2",
  "axum",
@@ -1452,7 +1452,7 @@ dependencies = [
 
 [[package]]
 name = "larust-cache"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "larust-core",
  "larust-orm",
@@ -1466,14 +1466,14 @@ dependencies = [
 
 [[package]]
 name = "larust-console"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "larust-core",
 ]
 
 [[package]]
 name = "larust-core"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "axum",
  "dotenvy",
@@ -1495,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "larust-db"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "axum",
  "form_urlencoded",
@@ -1514,14 +1514,14 @@ dependencies = [
 
 [[package]]
 name = "larust-events"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "larust-http"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "larust-image"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1561,7 +1561,7 @@ dependencies = [
 
 [[package]]
 name = "larust-lang"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "larust-core",
  "serde_json",
@@ -1570,7 +1570,7 @@ dependencies = [
 
 [[package]]
 name = "larust-live"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1585,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "larust-macros"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "larust-view",
  "proc-macro2",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "larust-mail"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "larust-core",
  "larust-queue",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "larust-notifications"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "larust-auth",
  "larust-core",
@@ -1622,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "larust-orm"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -1639,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "larust-queue"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "larust-core",
  "larust-orm",
@@ -1653,14 +1653,14 @@ dependencies = [
 
 [[package]]
 name = "larust-repository"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "larust-core",
 ]
 
 [[package]]
 name = "larust-scheduler"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "jiff-cron",
  "larust-core",
@@ -1672,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "larust-spa"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "axum",
  "larust-http",
@@ -1680,7 +1680,7 @@ dependencies = [
 
 [[package]]
 name = "larust-storage"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "larust-core",
  "tokio",
@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "larust-support"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "ammonia",
  "axum",
@@ -1721,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "larust-validation"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "axum",
  "form_urlencoded",
@@ -1731,7 +1731,7 @@ dependencies = [
 
 [[package]]
 name = "larust-view"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "axum",
  "serde",

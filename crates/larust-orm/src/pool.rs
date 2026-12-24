@@ -4,6 +4,20 @@ use sqlx::AnyPool;
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::OnceLock;
+use std::time::Duration;
+
+const SERVER_POOL_PING_AFTER: Duration = Duration::from_secs(30);
+const MYSQL_ANSI_QUOTES: &str = "SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')";
+
+async fn check_server_connection(
+    connection: &mut impl sqlx::Connection,
+    idle_for: Duration,
+) -> sqlx::Result<bool> {
+    if idle_for >= SERVER_POOL_PING_AFTER {
+        connection.ping().await?;
+    }
+    Ok(true)
+}
 
 /// Open connections only when a model list uses native SQLite rows.
 #[cfg(feature = "sqlite")]
@@ -50,10 +64,63 @@ pub(crate) fn sqlite_fast_pool() -> Option<&'static sqlx::SqlitePool> {
 }
 
 static POOL: OnceLock<AnyPool> = OnceLock::new();
+#[cfg(feature = "mysql")]
+static MYSQL_READ_POOL: OnceLock<crate::server_reads::ReadPool<sqlx::MySql>> = OnceLock::new();
+#[cfg(feature = "postgres")]
+static POSTGRES_READ_POOL: OnceLock<crate::server_reads::ReadPool<sqlx::Postgres>> =
+    OnceLock::new();
 /// SQLite only - see [`read_pool`]'s own doc comment. `None` for every
 /// other backend, and for SQLite before [`connect`] has run.
 static READ_POOL: OnceLock<AnyPool> = OnceLock::new();
 static BACKEND: OnceLock<Backend> = OnceLock::new();
+static GROUP_WRITER: OnceLock<crate::group_commit::GroupWriter> = OnceLock::new();
+
+#[cfg(feature = "mysql")]
+pub(crate) fn mysql_read_pool() -> Option<&'static crate::server_reads::ReadPool<sqlx::MySql>> {
+    if POOL_OVERRIDE.try_with(|_| ()).is_ok() || POOL.get()?.is_closed() {
+        return None;
+    }
+    MYSQL_READ_POOL.get()
+}
+
+#[cfg(feature = "postgres")]
+pub(crate) fn postgres_read_pool() -> Option<&'static crate::server_reads::ReadPool<sqlx::Postgres>>
+{
+    if POOL_OVERRIDE.try_with(|_| ()).is_ok() || POOL.get()?.is_closed() {
+        return None;
+    }
+    POSTGRES_READ_POOL.get()
+}
+
+pub(crate) fn group_writer() -> Option<&'static crate::group_commit::GroupWriter> {
+    if POOL_OVERRIDE.try_with(|_| ()).is_ok() {
+        return None;
+    }
+    GROUP_WRITER.get()
+}
+
+enum GroupCommit {
+    Disabled,
+    Enabled,
+    Adaptive,
+}
+
+fn group_commit_mode(backend: Backend) -> Result<GroupCommit, AppError> {
+    let key = match backend {
+        Backend::Sqlite => "DB_SQLITE_GROUP_COMMIT",
+        Backend::MySql => "DB_MYSQL_GROUP_COMMIT",
+        Backend::Postgres => return Ok(GroupCommit::Disabled),
+    };
+    match std::env::var(key).as_deref() {
+        Ok("true" | "1") => Ok(GroupCommit::Enabled),
+        Ok("adaptive") => Ok(GroupCommit::Adaptive),
+        Ok("false" | "0") | Err(std::env::VarError::NotPresent) => Ok(GroupCommit::Disabled),
+        _ => Err(AppError::Config(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{key} must be true, false, or adaptive"),
+        )))),
+    }
+}
 
 fn reader_limit(value: Option<&str>) -> Result<u32, AppError> {
     match value {
@@ -65,6 +132,22 @@ fn reader_limit(value: Option<&str>) -> Result<u32, AppError> {
             .ok_or_else(|| {
                 AppError::Config(Box::new(std::io::Error::other(
                     "DB_SQLITE_READERS must be an integer between 1 and 1024",
+                )))
+            }),
+    }
+}
+
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+fn server_reader_limit(value: Option<&str>) -> Result<u32, AppError> {
+    match value {
+        None => Ok(10),
+        Some(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n <= 1024)
+            .ok_or_else(|| {
+                AppError::Config(Box::new(std::io::Error::other(
+                    "DB_SERVER_READERS must be an integer between 0 and 1024",
                 )))
             }),
     }
@@ -146,10 +229,13 @@ tokio::task_local! {
 ///
 /// `DB_SQLITE_READERS` sets the limit per read pool (1..=1024, default 5).
 /// The SQLite writer always uses one connection.
+/// `DB_SERVER_READERS` sets the server list pool limit (default 10).
+/// A limit of zero routes lists through the regular server pool.
 pub async fn connect(database_url: &str) -> Result<(), AppError> {
     sqlx::any::install_default_drivers();
 
     let backend = parse_backend(database_url)?;
+    let group_commit = group_commit_mode(backend)?;
     let max_readers = if backend == Backend::Sqlite {
         let value = std::env::var_os("DB_SQLITE_READERS");
         Some(reader_limit(
@@ -157,6 +243,13 @@ pub async fn connect(database_url: &str) -> Result<(), AppError> {
         )?)
     } else {
         None
+    };
+    #[cfg(any(feature = "mysql", feature = "postgres"))]
+    let server_readers = if backend == Backend::Sqlite {
+        0
+    } else {
+        let value = std::env::var_os("DB_SERVER_READERS");
+        server_reader_limit(value.as_ref().map(|v| v.to_str().unwrap_or_default()))?
     };
     BACKEND.set(backend).ok();
 
@@ -228,9 +321,20 @@ pub async fn connect(database_url: &str) -> Result<(), AppError> {
         Backend::MySql | Backend::Postgres => 10,
     };
 
-    let pool = AnyPoolOptions::new()
+    let pool_options = AnyPoolOptions::new()
         .min_connections(1)
-        .max_connections(max_connections)
+        .max_connections(max_connections);
+    let pool_options = match backend {
+        Backend::Sqlite => pool_options,
+        // Keep checks for idle network connections without adding a
+        // server round trip to every checkout of a busy connection.
+        Backend::MySql | Backend::Postgres => pool_options
+            .test_before_acquire(false)
+            .before_acquire(|conn, metadata| {
+                Box::pin(check_server_connection(conn, metadata.idle_for))
+            }),
+    };
+    let pool = pool_options
         .after_connect(move |conn, _meta| {
             Box::pin(async move {
                 // `conn.execute(&str)` (the `Executor` trait method,
@@ -267,8 +371,7 @@ pub async fn connect(database_url: &str) -> Result<(), AppError> {
                         // the session's existing modes rather than
                         // silently dropping MySQL's own sane defaults
                         // (`STRICT_TRANS_TABLES`, etc.).
-                        conn.execute("SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')")
-                            .await?;
+                        conn.execute(MYSQL_ANSI_QUOTES).await?;
                     }
                     Backend::Postgres => {
                         // No session pragma needed - double-quoted
@@ -286,6 +389,45 @@ pub async fn connect(database_url: &str) -> Result<(), AppError> {
         .connect_with(options)
         .await
         .map_err(|e| AppError::Internal(Box::new(e)))?;
+
+    #[cfg(feature = "mysql")]
+    let mysql_reader = if backend == Backend::MySql && server_readers != 0 {
+        let options = sqlx::mysql::MySqlConnectOptions::from_str(&connect_url)
+            .map_err(|e| AppError::Config(Box::new(e)))?;
+        Some(
+            sqlx::mysql::MySqlPoolOptions::new()
+                .max_connections(server_readers)
+                .test_before_acquire(false)
+                .before_acquire(|conn, metadata| {
+                    Box::pin(check_server_connection(conn, metadata.idle_for))
+                })
+                .after_connect(|conn, _| {
+                    Box::pin(async move {
+                        sqlx::Executor::execute(conn, MYSQL_ANSI_QUOTES).await?;
+                        Ok(())
+                    })
+                })
+                .connect_lazy_with(options),
+        )
+    } else {
+        None
+    };
+    #[cfg(feature = "postgres")]
+    let postgres_reader = if backend == Backend::Postgres && server_readers != 0 {
+        let options = sqlx::postgres::PgConnectOptions::from_str(&connect_url)
+            .map_err(|e| AppError::Config(Box::new(e)))?;
+        Some(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(server_readers)
+                .test_before_acquire(false)
+                .before_acquire(|conn, metadata| {
+                    Box::pin(check_server_connection(conn, metadata.idle_for))
+                })
+                .connect_lazy_with(options),
+        )
+    } else {
+        None
+    };
 
     // Built only for SQLite, and only *after* the writer pool's own
     // `connect_with` above has resolved - WAL mode is a property of the
@@ -370,6 +512,18 @@ pub async fn connect(database_url: &str) -> Result<(), AppError> {
             "connect() called more than once",
         )))
     })?;
+    #[cfg(feature = "mysql")]
+    if let Some(pool) = mysql_reader {
+        MYSQL_READ_POOL
+            .set(crate::server_reads::ReadPool::new(pool))
+            .ok();
+    }
+    #[cfg(feature = "postgres")]
+    if let Some(pool) = postgres_reader {
+        POSTGRES_READ_POOL
+            .set(crate::server_reads::ReadPool::new(pool))
+            .ok();
+    }
     #[cfg(feature = "sqlite")]
     if let Some(native_reader) = native_reader {
         SQLITE_FAST_POOL.set(native_reader).ok();
@@ -383,6 +537,16 @@ pub async fn connect(database_url: &str) -> Result<(), AppError> {
         // twice - this can't fail in practice, `.ok()` just avoids a
         // second, redundant error path for the same impossible case.
         READ_POOL.set(read_pool).ok();
+    }
+    if !matches!(group_commit, GroupCommit::Disabled) {
+        let pool = POOL.get().expect("writer pool was just set");
+        GROUP_WRITER
+            .set(crate::group_commit::GroupWriter::start(
+                pool.clone(),
+                backend,
+                matches!(group_commit, GroupCommit::Adaptive),
+            ))
+            .ok();
     }
 
     Ok(())
@@ -596,6 +760,18 @@ mod tests {
         assert_eq!(reader_limit(Some("2")).unwrap(), 2);
         for value in ["", "0", "1.1", "-1", "1025", "invalid"] {
             assert!(reader_limit(Some(value)).is_err());
+        }
+    }
+
+    #[cfg(any(feature = "mysql", feature = "postgres"))]
+    #[test]
+    fn server_reader_limits() {
+        assert_eq!(server_reader_limit(None).unwrap(), 10);
+        assert_eq!(server_reader_limit(Some("0")).unwrap(), 0);
+        assert_eq!(server_reader_limit(Some("4")).unwrap(), 4);
+        assert_eq!(server_reader_limit(Some("1024")).unwrap(), 1024);
+        for value in ["", "1.1", "-1", "1025", "invalid"] {
+            assert!(server_reader_limit(Some(value)).is_err());
         }
     }
 

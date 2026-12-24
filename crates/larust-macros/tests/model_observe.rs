@@ -156,4 +156,23 @@ async fn observer_hooks_fire_in_order_around_the_real_generated_codegen() {
     // hook fires for it - nothing to observe.
     Post::delete(999_999).await.unwrap();
     assert!(CALLS.lock().unwrap().is_empty());
+
+    let batch = Post::create_many(vec![
+        NewPost {
+            title: "one".to_owned(),
+        },
+        NewPost {
+            title: "two".to_owned(),
+        },
+    ])
+    .await
+    .unwrap();
+    assert_eq!(
+        [batch[0].title.as_str(), batch[1].title.as_str()],
+        ["ONE", "TWO"]
+    );
+    assert_eq!(
+        *CALLS.lock().unwrap(),
+        ["creating", "creating", "created:ONE", "created:TWO"]
+    );
 }

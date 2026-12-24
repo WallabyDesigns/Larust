@@ -48,6 +48,7 @@ pub struct NewPost {          // every field except the primary key
 
 impl Post {
     pub async fn create(data: NewPost) -> Result<Post, AppError>;
+    pub async fn create_many(records: Vec<NewPost>) -> Result<Vec<Post>, AppError>;
     pub async fn find(id: i64) -> Result<Option<Post>, AppError>;
     pub async fn update(id: i64, data: NewPost) -> Result<Post, AppError>;
     pub async fn delete(id: i64) -> Result<(), AppError>;
@@ -78,6 +79,92 @@ column's full value (matching the reference app's own convention of
 building a `NewPost` from the existing row's other fields when only one
 is actually changing, as `PostController::update`/`ProfileController`
 both do).
+
+### SQLite inserts and batches
+
+SQLite uses a single `INSERT ... RETURNING *` by default. The returned
+model includes generated keys and database defaults. Add
+`#[sqlite_read_after_insert]` to models whose returned values must
+include changes made by `AFTER INSERT` triggers. This attribute applies
+to both `create()` and `create_many()`.
+
+`Post::create_many(records).await?` creates the records in a single
+transaction and returns them in input order. A failed insert rolls back
+the batch. Creating observers prepare the input before the transaction.
+Created observers run in input order after commit. If a created observer
+returns an error, the batch has already committed.
+
+Batching shares the cost of a durable SQLite commit across several rows.
+Choose a batch size that fits the application's transaction and memory needs.
+
+Set `DB_SQLITE_GROUP_COMMIT=true` at startup to let concurrent SQLite
+`create()` calls share a transaction on the existing writer. Each call
+still takes one record and returns its own model after commit. The writer
+drains up to 32 queued inserts without a timer and runs a lone insert
+immediately. Each insert in a group has a savepoint. An ordinary insert
+failure rolls back that insert. A transaction-wide rollback or commit
+failure fails the pending writes in the group.
+
+Set `DB_SQLITE_GROUP_COMMIT=adaptive` to send a lone model create directly
+to the writer. When another create arrives while that insert is in
+flight, new creates join the queue until the backlog drains. Adaptive
+mode uses the same savepoints and commits before replying to callers.
+
+Creating observers run on the caller before queueing. Created observers
+run after commit. This setting applies to the process-wide SQLite model
+writer. Explicit batch transactions, scoped pools, and raw SQL continue
+to use their regular connections and transaction boundaries.
+
+### PostgreSQL and MySQL inserts
+
+PostgreSQL creates models with `INSERT ... RETURNING`. MySQL and
+MariaDB use the generated ID from the insert response when available and
+fetch the saved row on the same connection. This returns database defaults
+and trigger updates. Larust checks server connections on checkout after
+they have been idle for at least 30 seconds.
+
+Set `DB_MYSQL_GROUP_COMMIT=true` at startup to let concurrent `create()`
+calls on MySQL or MariaDB share a transaction. Use this option only when
+the affected tables, including tables written by triggers, use a
+transactional storage engine such as InnoDB. Each caller receives its own
+model after commit. The writer drains up to 32 queued creates. During a
+burst, it gives a partial batch up to 1 ms to collect five creates. It
+starts isolated creates immediately. Each
+create in a group has a savepoint. A transaction-wide rollback or commit
+failure fails the group.
+
+Set `DB_MYSQL_GROUP_COMMIT=adaptive` to use direct inserts until the
+number of concurrent model creates reaches the writer pool limit. When
+the queue starts, new creates join it until the queued work finishes.
+The same transactional engine requirement applies in adaptive mode.
+
+Group commit defaults to off. It applies to the process-wide model writer.
+Creating observers run before queueing and created observers run after
+commit. `create_many()`, scoped pools, and raw SQL keep their own
+transaction boundaries.
+
+### PostgreSQL and MySQL lists
+
+`get()` and `paginate()` use the database's native SQLx driver to fetch
+lists. Larust reuses row buffers and still calls the model's existing
+`FromRow<AnyRow>` implementation. Explicit and scoped pools use their
+supplied connections. The native list pool opens connections on demand on
+the same database. `DB_SERVER_READERS` caps its connections per process and
+defaults to `10`. Set it to `0` to use the regular server pool for lists or
+to a value from `1` to `1024` to set the separate pool's limit. The regular
+server pool has its own limit of ten connections.
+
+Add `#[native_server_reads]` to a `#[derive(Model, sqlx::FromRow)]`
+struct to decode `get()` and `paginate()` directly from MySQL, MariaDB,
+or PostgreSQL rows. Larust resolves the model's column names once per
+result set and decodes the remaining rows by position.
+
+Use this attribute for models with ordinary field-to-column mapping and
+types supported by the enabled SQLx server drivers. Models with custom
+`FromRow` behavior should keep their existing declaration. SQLite,
+explicit pools, scoped pools, and reads with `DB_SERVER_READERS=0` use
+the regular decoder. Other operations, including `create()` and `find()`,
+also use their regular paths.
 
 ## `created_at` / `updated_at`: `#[timestamps]`
 

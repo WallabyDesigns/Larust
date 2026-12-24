@@ -112,7 +112,8 @@ async fn main() -> std::io::Result<()> {
     Application::configure()
         .with_config(|config, _| {
             #[cfg(feature = "servers")]
-            let url = std::env::var("BENCH_DATABASE").unwrap();
+            let url = std::env::var("BENCH_DATABASE")
+                .unwrap_or_else(|_| String::from("sqlite://database/database.sqlite"));
             #[cfg(not(feature = "servers"))]
             let url = "sqlite://database/database.sqlite";
             let name = url.split_once(':').unwrap().0;

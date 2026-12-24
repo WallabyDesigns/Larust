@@ -101,6 +101,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--seconds", type=int, default=10)
+    parser.add_argument("--default-pools", action="store_true",
+                        help="use each framework's default SQLite connection settings")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--related", action="store_true")
     scenario.add_argument("--sizes", action="store_true")
@@ -108,7 +110,10 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         parser.error("validation requires assertions")
-    os.environ["BENCH_READERS"] = "5"
+    if args.default_pools:
+        os.environ.pop("BENCH_READERS", None)
+    else:
+        os.environ["BENCH_READERS"] = "5"
     if args.related:
         cases = ["related"]
     elif args.sizes:
@@ -118,7 +123,7 @@ def main():
     with args.output.open("x", encoding="utf8") as output:
         for i in range(1 if args.smoke else args.rounds):
             for case in cases:
-                apps = ['larust', 'laravel5']
+                apps = ['larust', 'laravel' if args.default_pools else 'laravel5']
                 if i % 2:
                     apps.reverse()
                 for app in apps:

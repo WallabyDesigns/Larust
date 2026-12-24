@@ -71,13 +71,55 @@ pub mod push_registry {
 }
 
 pub mod orm {
+    // Select these in the support crate so generated code does not depend
+    // on feature names in the application crate.
+    #[doc(hidden)]
+    pub use crate::{__larust_mysql_model_decoder, __larust_postgres_model_decoder};
     #[cfg(feature = "sqlite")]
     pub use larust_orm::sqlite_reads;
+    #[doc(hidden)]
+    pub use larust_orm::{__group_insert_enabled, __insert_model};
 
     pub use larust_orm::{
         backend, connect, migrate, migrate_fresh, placeholder, pool, read_pool, sqlx, table_names,
         AnyRepository, Backend, BindValue, ConnectionConfig, DatabaseConnections, Driver, Factory,
         FactoryBuilder, Model, Op, Order, QueryBuilder, SoftDeletes,
+    };
+}
+
+#[cfg(feature = "mysql")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __larust_mysql_model_decoder {
+    ($query:expr, $columns:expr, $decode:expr) => {
+        $query.__with_mysql_decoder($columns, $decode)
+    };
+}
+
+#[cfg(not(feature = "mysql"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __larust_mysql_model_decoder {
+    ($query:expr, $columns:expr, $decode:expr) => {
+        $query
+    };
+}
+
+#[cfg(feature = "postgres")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __larust_postgres_model_decoder {
+    ($query:expr, $columns:expr, $decode:expr) => {
+        $query.__with_postgres_decoder($columns, $decode)
+    };
+}
+
+#[cfg(not(feature = "postgres"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __larust_postgres_model_decoder {
+    ($query:expr, $columns:expr, $decode:expr) => {
+        $query
     };
 }
 

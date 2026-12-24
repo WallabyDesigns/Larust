@@ -13,6 +13,7 @@ pub struct User {
 
 #[derive(Model, sqlx::FromRow, serde::Serialize)]
 #[table("posts")]
+#[cfg_attr(feature = "native-server-reads", native_server_reads)]
 #[belongs_to(User, foreign_key = "user_id")]
 pub struct Post {
     #[primary_key]
@@ -71,14 +72,24 @@ async fn borrowed_json() -> Result<impl larust_support::axum::response::IntoResp
 }
 
 async fn create(Json(input): Json<Input>) -> Result<Json<Post>, AppError> {
-    Ok(Json(
-        Post::create(NewPost {
+    Post::create(input.into()).await.map(Json)
+}
+
+impl From<Input> for NewPost {
+    fn from(input: Input) -> Self {
+        Self {
             user_id: input.user_id,
             title: input.title,
             content: input.content,
-        })
-        .await?,
-    ))
+        }
+    }
+}
+
+#[cfg(feature = "head-to-head")]
+async fn create_batch(Json(inputs): Json<Vec<Input>>) -> Result<Json<Vec<Post>>, AppError> {
+    Post::create_many(inputs.into_iter().map(Into::into).collect())
+        .await
+        .map(Json)
 }
 
 #[tokio::main]
@@ -90,7 +101,8 @@ async fn main() -> Result<(), AppError> {
         })
     })?;
     #[cfg(feature = "servers")]
-    let db = std::env::var("BENCH_DATABASE").unwrap();
+    let db = std::env::var("BENCH_DATABASE")
+        .unwrap_or_else(|_| String::from("sqlite://database/database.sqlite"));
     #[cfg(not(feature = "servers"))]
     let db = String::from("sqlite://database/database.sqlite");
     larust_support::orm::connect(&db).await?;
@@ -133,6 +145,9 @@ async fn main() -> Result<(), AppError> {
         .get("/api/encoded-json", throughput::encoded_json)
         .get("/api/cached-json", throughput::cached_json);
     #[cfg(feature = "head-to-head")]
-    let routes = routes.get("/api/shared-json", borrowed_json);
+    let routes = routes
+        .get("/api/shared-json", borrowed_json)
+        .post("/api/create-returning", create)
+        .post("/api/create-batch", create_batch);
     app.router(routes.into_axum_router()).serve().await
 }

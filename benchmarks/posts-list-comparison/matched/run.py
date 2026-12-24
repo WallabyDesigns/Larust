@@ -21,6 +21,10 @@ ROWS = [dict(id=i + 1, user_id=1, title=f"Bench post {i}",
 def binary(app):
     if app in ("stock", "updated", "memoff", "laravel-off"):
         return ROOT / "larust/target/engine-test" / (app + EXE)
+    if app in ("larust-group-commit", "larust-adaptive-commit"):
+        app = "larust"
+    if app == "larust-group-baseline":
+        app = "larust-baseline"
     if app in ("laravel1", "laravel5"):
         app = "laravel"
     if app == "demo":
@@ -31,8 +35,9 @@ def binary(app):
 
 
 @contextmanager
-def server(app, *, database=None, seed=ROWS, users=(), index_page=False, on_exit=None):
-    with tempfile.TemporaryDirectory() as directory:
+def server(app, *, database=None, seed=ROWS, users=(), index_page=False,
+           group_commit=False, on_exit=None):
+    with tempfile.TemporaryDirectory(dir=os.getenv("BENCH_DB_PARENT")) as directory:
         work = Path(directory)
         db = work / "database/database.sqlite"
         db.parent.mkdir()
@@ -61,6 +66,14 @@ def server(app, *, database=None, seed=ROWS, users=(), index_page=False, on_exit
                    LOG_LEVEL="error", APP_KEY="base64:" + "A"*43 + "=")
         env.pop("BENCH_CONNECTIONS", None)
         env.pop("BENCH_DATABASE", None)
+        env["DB_SQLITE_GROUP_COMMIT"] = "adaptive" if group_commit == "adaptive" else (
+            "true" if group_commit else "false"
+        )
+        env["DB_MYSQL_GROUP_COMMIT"] = {
+            "larust-group-commit": "true",
+            "larust-group-baseline": "true",
+            "larust-adaptive-commit": "adaptive",
+        }.get(app, "false")
         if database:
             env["BENCH_DATABASE"] = database
         env["DB_SQLITE_READERS"] = os.getenv("BENCH_READERS", "5")
@@ -115,32 +128,37 @@ def assert_no_transport_errors(result):
         raise TransportError(result["errorDistribution"])
 
 
-def load(url, clients, write=False, duration=0, count=0):
+def load(url, clients, write=False, duration=0, count=0, body=POST):
     cmd = [os.environ.get("BENCH_OHA", "oha"), "--no-tui", "--output-format", "json", "--disable-compression",
            "-r", "0", "-t", "12s", "-H", "Accept: application/json", "-c", str(clients)]
     cmd += ["-n", str(count)] if count else ["-z", f"{duration}s", "-w"]
     if write:
-        cmd += ["-m", "POST", "-T", "application/json", "-d", json.dumps(POST)]
+        cmd += ["-m", "POST", "-T", "application/json", "-d", json.dumps(body)]
     return json.loads(subprocess.check_output(cmd + [url], timeout=duration + 45))
 
 def measure(app, case, clients, seconds, *, endpoint=None, seed=ROWS, index_page=False,
-            on_exit=None, expected=None):
-    with server(app, seed=seed, index_page=index_page, on_exit=on_exit) as (url, db):
+            on_exit=None, expected=None, write_endpoint=None, batch_size=1, group_commit=False):
+    with server(app, seed=seed, index_page=index_page, group_commit=group_commit,
+                on_exit=on_exit) as (url, db):
         target = url + (endpoint or ("ping" if case == "ping" else "posts"))
-        write = case == "create"
+        write = case == "create" or write_endpoint is not None
         if expected is None:
             expected = {"ok": True} if case == "ping" else seed
             if endpoint == "page":
                 expected = seed[:25]
         data, size = request(target)
         assert data == expected, (app, case, str(data)[:250])
+        body = [POST] * batch_size if batch_size > 1 else POST
+        warm_count = 50 if write else 500
         if write:
-            data, size = request(target, POST)
-            assert data == dict(id=102, **POST), data
-        warm = load(target, clients, write, count=50 if write else 500)
-        assert warm["statusCodeDistribution"] == {"200": 50 if write else 500}, warm
+            target = url + (write_endpoint or "posts")
+            data, size = request(target, body)
+            saved = [dict(id=len(seed) + index + 1, **POST) for index in range(batch_size)]
+            assert data == (saved if batch_size > 1 else saved[0]), data
+        warm = load(target, clients, write, count=warm_count, body=body)
+        assert warm["statusCodeDistribution"] == {"200": warm_count}, warm
         assert_no_transport_errors(warm)
-        result = load(target, clients, write, duration=seconds)
+        result = load(target, clients, write, duration=seconds, body=body)
         codes = result["statusCodeDistribution"]
         ok = codes.get("200", 0)
         if not ok:
@@ -152,9 +170,10 @@ def measure(app, case, clients, seconds, *, endpoint=None, seed=ROWS, index_page
             journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
         conn.close()
         if write:
-            assert created == total - len(seed) and created >= 51 + ok, (created, total, ok)
+            untimed = (warm_count + 1) * batch_size
+            assert created == total - len(seed) and created >= untimed + ok * batch_size, (created, total, ok)
             if not result["errorDistribution"] and set(codes) == {"200"}:
-                assert created == 51 + ok
+                assert created == untimed + ok * batch_size
         else:
             assert total == len(seed), (total, len(seed))
             assert_no_transport_errors(result)
@@ -163,7 +182,8 @@ def measure(app, case, clients, seconds, *, endpoint=None, seed=ROWS, index_page
         assert journal == "wal", journal
         return dict(framework=app, case=case, clients=clients, seconds=seconds,
                     binary_bytes=binary(app).stat().st_size, sample_bytes=size,
-                    db_rows=total, journal=journal, inserted=created - 51 if write else 0,
+                    db_rows=total, journal=journal, inserted=created - untimed if write else 0,
+                    rows_per_request=batch_size if write else 0,
                     http_200_per_second=ok/result["summary"]["total"], oha=result)
 
 

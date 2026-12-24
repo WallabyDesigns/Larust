@@ -2,7 +2,7 @@
 
 use larust_orm::{with_pool_override, Backend, Op, QueryBuilder};
 use sqlx::any::AnyPoolOptions;
-use sqlx::{Column, Row, TypeInfo};
+use sqlx::{Column, Row, TypeInfo, Value, ValueRef};
 
 #[derive(sqlx::FromRow, Debug, PartialEq)]
 struct Item {
@@ -60,6 +60,22 @@ async fn default_reads_preserve_results_and_scoped_connections() {
     assert_eq!(expected.len(), 297);
     assert_eq!(expected[0].id, 3);
     assert_eq!(query().get().await.unwrap(), expected);
+    struct RawName(sqlx::any::AnyValue);
+    impl<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> for RawName {
+        fn from_row(row: &'r sqlx::any::AnyRow) -> Result<Self, sqlx::Error> {
+            Ok(Self(ValueRef::to_owned(&row.try_get_raw("name")?)))
+        }
+    }
+    let read_name =
+        |name: &RawName| <String as sqlx::Decode<sqlx::Any>>::decode(name.0.as_ref()).unwrap();
+    let names = QueryBuilder::<RawName>::new("items")
+        .oldest("id")
+        .limit(4)
+        .get()
+        .await
+        .unwrap();
+    assert_eq!(read_name(&names[2]), "x' OR 1=1");
+    assert_eq!(read_name(&names[3]), "normal");
     assert_eq!(query().get_sqlite_fast().await.unwrap(), expected);
     assert_eq!(query().paginate(25).await.unwrap(), expected[..25]);
     assert_eq!(query().count().await.unwrap(), 297);

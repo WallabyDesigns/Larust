@@ -139,6 +139,10 @@ pub struct QueryBuilder<T> {
     /// `#[soft_deletes]`) - set only by the hidden setter below, which
     /// only the *generated* `query()` for a soft-deletable model calls.
     soft_delete: Option<(&'static str, SoftDeleteFilter)>,
+    #[cfg(feature = "mysql")]
+    mysql_decoder: Option<crate::server_reads::ModelDecoder<T, sqlx::mysql::MySqlRow>>,
+    #[cfg(feature = "postgres")]
+    postgres_decoder: Option<crate::server_reads::ModelDecoder<T, sqlx::postgres::PgRow>>,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -173,8 +177,34 @@ where
             order_by: Vec::new(),
             limit: None,
             soft_delete: None,
+            #[cfg(feature = "mysql")]
+            mysql_decoder: None,
+            #[cfg(feature = "postgres")]
+            postgres_decoder: None,
             _marker: PhantomData,
         }
+    }
+
+    #[cfg(feature = "mysql")]
+    #[doc(hidden)]
+    pub fn __with_mysql_decoder(
+        mut self,
+        columns: &'static [&'static str],
+        decode: fn(&sqlx::mysql::MySqlRow, &[usize]) -> sqlx::Result<T>,
+    ) -> Self {
+        self.mysql_decoder = Some(crate::server_reads::ModelDecoder { columns, decode });
+        self
+    }
+
+    #[cfg(feature = "postgres")]
+    #[doc(hidden)]
+    pub fn __with_postgres_decoder(
+        mut self,
+        columns: &'static [&'static str],
+        decode: fn(&sqlx::postgres::PgRow, &[usize]) -> sqlx::Result<T>,
+    ) -> Self {
+        self.postgres_decoder = Some(crate::server_reads::ModelDecoder { columns, decode });
+        self
     }
 
     /// Not part of the public API (hence `#[doc(hidden)]`, not a true
@@ -412,6 +442,42 @@ where
     }
 
     pub async fn get(self) -> Result<Vec<T>, AppError> {
+        #[cfg(feature = "mysql")]
+        if let Some(pool) = crate::pool::mysql_read_pool() {
+            let sql = self.build_sql(Backend::MySql, None);
+            let args = arguments::<sqlx::MySql>(&self.wheres)?;
+            let mut lease = pool
+                .acquire()
+                .await
+                .map_err(|e| AppError::Internal(Box::new(e)))?;
+            let rows =
+                sqlx::query_with(sqlx::AssertSqlSafe(sql), args).fetch(&mut *lease.connection);
+            let models = match self.mysql_decoder {
+                Some(decoder) => crate::server_reads::collect_models(rows, decoder).await,
+                None => crate::server_reads::collect(rows).await,
+            }
+            .map_err(|e| AppError::Internal(Box::new(e)))?;
+            lease.reuse();
+            return Ok(models);
+        }
+        #[cfg(feature = "postgres")]
+        if let Some(pool) = crate::pool::postgres_read_pool() {
+            let sql = self.build_sql(Backend::Postgres, None);
+            let args = arguments::<sqlx::Postgres>(&self.wheres)?;
+            let mut lease = pool
+                .acquire()
+                .await
+                .map_err(|e| AppError::Internal(Box::new(e)))?;
+            let rows =
+                sqlx::query_with(sqlx::AssertSqlSafe(sql), args).fetch(&mut *lease.connection);
+            let models = match self.postgres_decoder {
+                Some(decoder) => crate::server_reads::collect_models(rows, decoder).await,
+                None => crate::server_reads::collect(rows).await,
+            }
+            .map_err(|e| AppError::Internal(Box::new(e)))?;
+            lease.reuse();
+            return Ok(models);
+        }
         #[cfg(feature = "sqlite")]
         if let Some(workers) = crate::pool::sqlite_read_workers().await {
             let sql = self.build_sql(Backend::Sqlite, None);
@@ -515,8 +581,14 @@ where
     /// state, while `get()` remains compatible with existing models.
     pub async fn get_on(self, database: &AnyPool) -> Result<Vec<T>, AppError> {
         let sql = self.build_sql(backend(), None);
-        sqlx::query_as_with::<Any, T, _>(sqlx::AssertSqlSafe(sql), arguments::<Any>(&self.wheres)?)
-            .fetch_all(database)
+        let args = arguments::<Any>(&self.wheres)?;
+        let mut connection = database
+            .acquire()
+            .await
+            .map_err(|e| AppError::Internal(Box::new(e)))?;
+        // Skip the pool's forwarding stream for each row in the result.
+        sqlx::query_as_with::<Any, T, _>(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(&mut *connection)
             .await
             .map_err(|e| AppError::Internal(Box::new(e)))
     }

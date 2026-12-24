@@ -124,18 +124,24 @@ building from source.
 
 ## Benchmark against Laravel Rust
 
-Both apps used their default ORM read paths to query and return 101
-SQLite posts on every request. Rates are median successful requests
-per second from three runs with 50 concurrent clients.
+Both apps used their default ORM to query and return 101 posts on every
+request. Rates are median successful requests per second with 50
+concurrent clients.
 
-| Environment | Larust | Laravel Rust 0.2.0 |
-|---|---:|---:|
-| Windows | **50,149** | 6,571 |
-| Ubuntu under WSL2 | **34,161** | 4,830 |
+| Database | Environment | Larust req/s | Laravel Rust 0.2.0 req/s |
+|---|---|---:|---:|
+| SQLite | Windows | **68,912** | 4,900 |
+| SQLite | Ubuntu under WSL2 | **84,407** | 3,236 |
+| PostgreSQL 17.12 | Windows | **30,569** | 26,822 |
+| MariaDB 10.4.32 | Windows | **26,983** | 23,830 |
 
-See the [benchmark README](benchmarks/README.md) for the full results,
-raw samples, and reproduction commands, including counts, indexed
-lookups, mixed reads and writes, and earlier database comparisons.
+On MariaDB, Larust's opt-in group commit reached **430 durable single-row
+writes/s at five clients** and **1,566 at 50 clients**, versus 329 and 650
+for Laravel Rust. At ten clients Laravel Rust led, 651 to 509 writes/s.
+[MariaDB write results and settings](benchmarks/README.md#mariadb-single-row-group-commit)
+
+See the [benchmark README](benchmarks/README.md) for latency, batch
+results, raw samples, and reproduction commands.
 
 ## Repository layout
 

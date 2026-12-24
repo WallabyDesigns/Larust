@@ -5,15 +5,20 @@
 
 mod config;
 mod factory;
+mod group_commit;
 mod introspect;
 mod migrate;
 mod model;
 mod pool;
 mod query_builder;
 mod repository;
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+mod server_reads;
 
 pub use config::{ConnectionConfig, DatabaseConnections, Driver};
 pub use factory::{Factory, FactoryBuilder};
+#[doc(hidden)]
+pub use group_commit::{__group_insert_enabled, __insert_model};
 pub use introspect::table_names;
 pub use migrate::fresh as migrate_fresh;
 pub use migrate::run as migrate;

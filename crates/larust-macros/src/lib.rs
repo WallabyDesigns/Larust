@@ -91,6 +91,10 @@ pub fn error_view(input: TokenStream) -> TokenStream {
 /// `New*` struct, matching Eloquent's own "never set these yourself"
 /// behavior.
 ///
+/// SQLite model creation uses `INSERT ... RETURNING` by default.
+/// `#[sqlite_read_after_insert]` fetches the saved row to include values
+/// written by SQLite `AFTER INSERT` triggers.
+///
 /// `#[soft_deletes]` (Laravel's `SoftDeletes` trait) opts into a nullable
 /// `deleted_at: Option<i64>` field: `delete()` sets it instead of
 /// removing the row, every `query()`/`find()`/`all()`/route-model-binding
@@ -139,6 +143,9 @@ pub fn error_view(input: TokenStream) -> TokenStream {
         primary_key,
         route_key,
         timestamps,
+        sqlite_read_after_insert,
+        sqlite_insert_returning,
+        native_server_reads,
         soft_deletes,
         observe,
         has_many,

@@ -1498,6 +1498,13 @@ Generates:
   `QueryBuilder::where_eq(Post::TITLE, ...)`.
 - `query()`, `all()`, `find(id)`, `create(data)`, `delete(id)` - thin
   wrappers over `larust_support::orm::QueryBuilder`/raw `sqlx` calls.
+- `create_many(records)` inserts a batch in one transaction and returns
+  its models in input order. SQLite uses `INSERT ... RETURNING` for both
+  create methods. Use `#[sqlite_read_after_insert]` when the returned
+  model needs values set by an `AFTER INSERT` trigger.
+- `#[native_server_reads]` generates direct row decoders for model lists
+  on MySQL, MariaDB, and PostgreSQL. It maps field names to columns once
+  per result set. [Model configuration](database/models-and-relationships.md#postgresql-and-mysql-lists)
 - **Route model binding**: `impl axum::extract::FromRequestParts<S> for
   StructName`. The route parameter name defaults to
   `to_snake_case(struct_name)` (`Post` → `"post"`, matching Laravel's own

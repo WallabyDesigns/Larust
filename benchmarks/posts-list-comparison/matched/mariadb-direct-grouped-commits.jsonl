@@ -1,0 +1,9 @@
+{"round": 1, "batch": 1, "clients": 5, "commit_flush": 1, "elapsed": 4.01104998588562, "rows": 1311, "rows_per_second": 326.8470860780204, "p99_ms": 23.6702}
+{"round": 1, "batch": 5, "clients": 5, "commit_flush": 1, "elapsed": 4.010784864425659, "rows": 6435, "rows_per_second": 1604.4241258304155, "p99_ms": 26.0255}
+{"round": 1, "batch": 20, "clients": 5, "commit_flush": 1, "elapsed": 4.008965730667114, "rows": 25980, "rows_per_second": 6480.4744528651245, "p99_ms": 25.3463}
+{"round": 2, "batch": 20, "clients": 5, "commit_flush": 1, "elapsed": 4.01441764831543, "rows": 26420, "rows_per_second": 6581.278360782074, "p99_ms": 25.3078}
+{"round": 2, "batch": 5, "clients": 5, "commit_flush": 1, "elapsed": 4.008377313613892, "rows": 6425, "rows_per_second": 1602.8930156296385, "p99_ms": 25.119}
+{"round": 2, "batch": 1, "clients": 5, "commit_flush": 1, "elapsed": 4.009343862533569, "rows": 1302, "rows_per_second": 324.74141521432017, "p99_ms": 24.7094}
+{"round": 3, "batch": 5, "clients": 5, "commit_flush": 1, "elapsed": 4.00981330871582, "rows": 6430, "rows_per_second": 1603.565928125284, "p99_ms": 24.8041}
+{"round": 3, "batch": 1, "clients": 5, "commit_flush": 1, "elapsed": 4.0090649127960205, "rows": 1320, "rows_per_second": 329.25383567296734, "p99_ms": 24.6595}
+{"round": 3, "batch": 20, "clients": 5, "commit_flush": 1, "elapsed": 4.013740062713623, "rows": 26060, "rows_per_second": 6492.697482352972, "p99_ms": 26.1705}

@@ -138,8 +138,10 @@ The single writer stays separate. MySQL and PostgreSQL ignore this setting.
 Ordinary file-backed SQLite models use dedicated read workers by default
 for `get()`, `paginate()`, and `first()`, including `Model::find()`. Workers
 run a complete query and return its rows together. Larust decodes each
-model with its existing `FromRow<AnyRow>` implementation. Workers start
-on the first eligible read.
+model with its existing `FromRow<AnyRow>` implementation. Model lists use
+a shared text buffer per result and reuse each decoder slot when its
+previous value is no longer referenced. Workers start on the first
+eligible read.
 They use `DB_SQLITE_READERS` up to 32 workers. Explicit or scoped pools,
 connection URLs with custom parameters, computed columns, and result sets
 that exceed the worker's 1 MiB buffer budget use the existing SQLx path.

@@ -2,8 +2,18 @@ use larust_support::repository::Repository;
 use larust_support::Model;
 
 #[derive(Model, sqlx::FromRow, Debug, PartialEq, Clone)]
+#[native_server_reads]
 #[table("posts")]
+#[sqlite_read_after_insert]
 pub struct Post {
+    #[primary_key]
+    pub id: i64,
+    pub title: String,
+}
+
+#[derive(Model, sqlx::FromRow, Debug)]
+#[table("posts")]
+pub struct ReturningPost {
     #[primary_key]
     pub id: i64,
     pub title: String,
@@ -120,6 +130,88 @@ async fn model_crud_round_trip_against_real_sqlite() {
     })
     .await;
     assert_eq!(via_generic_model.title, "Created via generic Model trait");
+
+    let pool = larust_support::orm::pool().unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER normalize_post AFTER INSERT ON posts
+         BEGIN UPDATE posts SET title = trim(title) WHERE id = NEW.id; END;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let normalized = Post::create(NewPost {
+        title: "  Saved title  ".to_string(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(normalized.title, "Saved title");
+    assert_eq!(Post::find(normalized.id).await.unwrap(), Some(normalized));
+
+    sqlx::raw_sql(
+        "DROP TABLE posts; CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT NOT NULL);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    // Force SQLite to return ID 0 from a regular rowid insert. SQLx's Any
+    // adapter represents this insert result as None.
+    sqlx::query("INSERT INTO posts (id, title) VALUES (-1, 'negative row')")
+        .execute(pool)
+        .await
+        .unwrap();
+    let zero = Post::create(NewPost {
+        title: "Zero ID".to_string(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(zero.id, 0);
+
+    sqlx::raw_sql(
+        "CREATE UNIQUE INDEX posts_title ON posts(title);
+         CREATE TRIGGER normalize_post AFTER INSERT ON posts
+         BEGIN UPDATE posts SET title = trim(title) WHERE id = NEW.id; END;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let make = |title: &str| NewReturningPost {
+        title: title.to_owned(),
+    };
+    let returned = ReturningPost::create(make("  Returned title  "))
+        .await
+        .unwrap();
+    assert_eq!(returned.title, "  Returned title  ");
+    assert_eq!(
+        Post::find(returned.id).await.unwrap().unwrap().title,
+        "Returned title"
+    );
+    let batch = ReturningPost::create_many(vec![make("first"), make("second")])
+        .await
+        .unwrap();
+    assert_eq!(
+        batch
+            .iter()
+            .map(|post| post.title.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    let before = Post::query().count().await.unwrap();
+    assert!(
+        ReturningPost::create_many(vec![make("rollback"), make("first")])
+            .await
+            .is_err()
+    );
+    assert_eq!(Post::query().count().await.unwrap(), before);
+    assert!(ReturningPost::create_many(Vec::new())
+        .await
+        .unwrap()
+        .is_empty());
+    let trigger_rows = Post::create_many(vec![NewPost {
+        title: "  Batch saved  ".to_owned(),
+    }])
+    .await
+    .unwrap();
+    assert_eq!(trigger_rows[0].title, "Batch saved");
 }
 
 async fn create_generically<M: larust_support::orm::Model>(data: M::New) -> M {

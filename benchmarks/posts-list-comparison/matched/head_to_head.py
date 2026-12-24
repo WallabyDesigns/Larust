@@ -10,16 +10,16 @@ import time
 from run import ROWS, TransportError, binary, measure, request, server
 from verify import mixed, peak_memory, related
 
-APPS = ("larust", "laravel5")
+APPS = ("larust", "laravel")
 ENDPOINTS = ("posts", "shared-json", "lookup", "count", "page", "related", "mixed", "ping")
 POINT_CONTROLS = {"first": "first-sqlx", "exists": "exists-sqlx-model"}
 PAGE_ROWS = 100_000
 PAGE_USERS = 1_000
 
 
-def validate_shared_json(app):
+def validate_list(app, endpoint):
     with server(app) as (url, db):
-        url += "shared-json"
+        url += endpoint
         expected = [dict(row) for row in ROWS]
         assert request(url)[0] == expected, app
         expected[0]["title"] = 'Test "quotes", Unicode \u4e16\u754c, and a newline\n'
@@ -98,6 +98,14 @@ def run_case(app, case, seconds):
                 for i in range(PAGE_ROWS)]
         rows = [measure(app, case, 50, seconds, endpoint="page", seed=seed, index_page=True,
                         expected=seed[::PAGE_USERS][:25], on_exit=capture)]
+    elif case == "create":
+        rows = [measure(app, case, 5, seconds, endpoint="posts", on_exit=capture)]
+    elif case == "create-returning":
+        rows = [measure(app, case, 5, seconds, endpoint="posts",
+                        write_endpoint=case, on_exit=capture)]
+    elif case == "create-batch":
+        rows = [measure(app, case, 5, seconds, endpoint="posts",
+                        write_endpoint=case, batch_size=50, on_exit=capture)]
     else:
         expected = {"lookup": ROWS[:1], "count": len(ROWS), "count-sqlx": len(ROWS),
                     "first": ROWS[:1], "first-sqlx": ROWS[:1],
@@ -107,7 +115,7 @@ def run_case(app, case, seconds):
         row.update(memory)
         row["framework"] = "laravel" if app == "laravel5" else app
         row["binary_bytes"] = binary(app).stat().st_size
-        if case in ("posts", "shared-json"):
+        if case in ("posts", "shared-json", "query-json"):
             assert row["sample_bytes"] == 10_177, (app, case, row["sample_bytes"])
     return rows
 
@@ -118,35 +126,59 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=int, default=5)
     parser.add_argument("--cases", nargs="+",
-                        choices=(*ENDPOINTS, *POINT_CONTROLS, "page-indexed"), default=ENDPOINTS)
+                        choices=(*ENDPOINTS, *POINT_CONTROLS,
+                                 "page-indexed", "create", "create-returning", "create-batch", "query-json"),
+                        default=ENDPOINTS)
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--count-control", action="store_true",
                         help="include Larust's explicit SQLx count alongside the default counts")
     parser.add_argument("--point-control", action="store_true",
                         help="include Larust's explicit SQLx model lookup for first and exists")
+    parser.add_argument("--larust-baseline", action="store_true",
+                        help="include a saved bench-larust-baseline executable on matching cases")
+    parser.add_argument("--laravel-single-writer", action="store_true",
+                        help="also time Laravel Rust with one pooled connection for standalone inserts")
+    parser.add_argument("--matched-pools", action="store_true",
+                        help="limit Laravel Rust to five pooled connections for older runs")
     parser.add_argument("--transport-retries", type=int, default=2)
     args = parser.parse_args()
     if not __debug__ or args.rounds < 1 or args.seconds < 1 or args.transport_retries < 0:
         parser.error("enable assertions, use positive rounds and seconds, and nonnegative retries")
     os.environ["BENCH_READERS"] = "5"
+    applications = ("larust", "laravel5") if args.matched_pools else APPS
+    if args.larust_baseline and not binary("larust-baseline").is_file():
+        parser.error("--larust-baseline requires a saved bench-larust-baseline executable")
+    if "posts" in args.cases:
+        for app in (*applications, "larust-baseline") if args.larust_baseline else applications:
+            validate_list(app, "posts")
+    if "query-json" in args.cases:
+        validate_list("larust", "query-json")
     if "shared-json" in args.cases or args.verify_only:
-        for app in APPS:
-            validate_shared_json(app)
+        for app in applications:
+            validate_list(app, "shared-json")
     if "count" in args.cases or args.verify_only:
-        for app in APPS:
+        for app in applications:
             validate_count(app, args.count_control)
     point_cases = [case for case in POINT_CONTROLS if case in args.cases]
     if point_cases:
-        for app in APPS:
+        for app in applications:
             validate_point_reads(app, point_cases, args.point_control)
     if args.verify_only:
         return
 
     with args.output.open("x", encoding="utf-8") as out:
         for round_index in range(args.rounds):
-            apps = APPS if round_index % 2 == 0 else APPS[::-1]
+            apps = applications if round_index % 2 == 0 else applications[::-1]
             for case in args.cases:
-                trials = [(app, case) for app in apps]
+                if case in ("query-json", "create-returning", "create-batch"):
+                    trials = [("larust", case)]
+                else:
+                    trials = [(app, case) for app in apps]
+                    if case == "create" and args.laravel_single_writer:
+                        trials.append(("laravel1", case))
+                    if args.larust_baseline:
+                        baseline = ("larust-baseline", case)
+                        trials = [*trials, baseline] if round_index % 2 == 0 else [baseline, *trials]
                 if (case == "count" and args.count_control) or (case in POINT_CONTROLS and args.point_control):
                     control = ("larust", "count-sqlx" if case == "count" else POINT_CONTROLS[case])
                     trials = [*trials, control] if round_index % 2 == 0 else [control, *trials]

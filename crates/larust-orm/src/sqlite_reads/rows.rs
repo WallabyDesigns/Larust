@@ -6,13 +6,38 @@ use rusqlite::{
 };
 use sqlx::any::{AnyRow, AnyTypeInfoKind};
 use sqlx_core::any::{AnyColumn, AnyTypeInfo, AnyValue, AnyValueKind};
-use std::{mem::size_of, sync::Arc};
+use std::{mem::size_of, ops::Range, sync::Arc};
 
 const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 
 pub(crate) struct QueryRows {
     row: AnyRow,
-    values: Vec<AnyValue>,
+    values: Vec<BufferedValue>,
+    text: String,
+}
+
+enum BufferedValue {
+    Value(AnyValueKind),
+    Text(Range<usize>),
+}
+
+impl BufferedValue {
+    fn decode_into(self, target: &mut AnyValue, text: &str) {
+        target.kind = match self {
+            Self::Value(kind) => kind,
+            Self::Text(range) => {
+                let value = &text[range];
+                if let AnyValueKind::Text(owned) = &mut target.kind {
+                    if let Some(string) = Arc::get_mut(owned) {
+                        string.clear();
+                        string.push_str(value);
+                        return;
+                    }
+                }
+                AnyValueKind::Text(Arc::new(value.to_owned()))
+            }
+        };
+    }
 }
 
 impl QueryRows {
@@ -23,7 +48,13 @@ impl QueryRows {
         if self.row.columns.is_empty() {
             return Ok(None);
         }
-        self.row.values = self.values;
+        self.row.values.extend(self.values.into_iter().map(|value| {
+            let mut target = AnyValue {
+                kind: AnyValueKind::Null(AnyTypeInfoKind::Null),
+            };
+            value.decode_into(&mut target, &self.text);
+            target
+        }));
         T::from_row(&self.row).map(Some).map_err(internal)
     }
 
@@ -34,13 +65,16 @@ impl QueryRows {
             return Ok(Vec::new());
         }
         let width = self.row.columns.len();
-        self.row.values.reserve_exact(width);
+        self.row.values.resize_with(width, || AnyValue {
+            kind: AnyValueKind::Null(AnyTypeInfoKind::Null),
+        });
         let mut models = Vec::with_capacity(self.values.len() / width);
         let mut values = self.values.into_iter();
         while values.len() != 0 {
-            self.row.values.extend(values.by_ref().take(width));
+            for (target, value) in self.row.values.iter_mut().zip(values.by_ref()) {
+                value.decode_into(target, &self.text);
+            }
             models.push(T::from_row(&self.row).map_err(internal)?);
-            self.row.values.clear();
         }
         Ok(models)
     }
@@ -67,6 +101,7 @@ pub(crate) fn fetch(
                 values: Vec::new(),
             },
             values: Vec::new(),
+            text: String::new(),
         }));
     };
 
@@ -86,12 +121,15 @@ pub(crate) fn fetch(
         column_names.insert(columns[ordinal].name.clone(), ordinal);
     }
     let mut values = Vec::new();
+    let mut text = String::new();
     let mut bytes = 0;
-    if !append_values(first, &columns, &mut values, &mut bytes)? {
+    // Use the first row's strings directly. Point reads and one-row
+    // lists avoid allocating a separate text buffer.
+    if !append_values(first, &columns, &mut values, None, &mut bytes)? {
         return Ok(None);
     }
     while let Some(next) = rows.next().map_err(internal)? {
-        if !append_values(next, &columns, &mut values, &mut bytes)? {
+        if !append_values(next, &columns, &mut values, Some(&mut text), &mut bytes)? {
             return Ok(None);
         }
     }
@@ -102,6 +140,7 @@ pub(crate) fn fetch(
             columns,
         },
         values,
+        text,
     }))
 }
 
@@ -121,7 +160,8 @@ fn column_kind(declared_type: &str) -> Option<AnyTypeInfoKind> {
 fn append_values(
     row: &rusqlite::Row<'_>,
     columns: &[AnyColumn],
-    values: &mut Vec<AnyValue>,
+    values: &mut Vec<BufferedValue>,
+    mut text: Option<&mut String>,
     bytes: &mut usize,
 ) -> Result<bool, AppError> {
     for col in columns {
@@ -132,7 +172,7 @@ fn append_values(
         };
         *bytes = bytes
             .saturating_add(payload)
-            .saturating_add(size_of::<AnyValue>());
+            .saturating_add(size_of::<BufferedValue>());
         if *bytes > MAX_BUFFER_BYTES {
             return Ok(false);
         }
@@ -140,12 +180,19 @@ fn append_values(
             ValueRef::Null => AnyValueKind::Null(col.type_info.kind),
             ValueRef::Integer(value) => AnyValueKind::BigInt(value),
             ValueRef::Real(value) => AnyValueKind::Double(value),
-            ValueRef::Text(value) => AnyValueKind::Text(Arc::new(
-                std::str::from_utf8(value).map_err(internal)?.to_owned(),
-            )),
+            ValueRef::Text(value) => {
+                let value = std::str::from_utf8(value).map_err(internal)?;
+                if let Some(text) = text.as_deref_mut() {
+                    let start = text.len();
+                    text.push_str(value);
+                    values.push(BufferedValue::Text(start..text.len()));
+                    continue;
+                }
+                AnyValueKind::Text(Arc::new(value.to_owned()))
+            }
             ValueRef::Blob(value) => AnyValueKind::Blob(Arc::new(value.to_vec())),
         };
-        values.push(AnyValue { kind });
+        values.push(BufferedValue::Value(kind));
     }
     Ok(true)
 }

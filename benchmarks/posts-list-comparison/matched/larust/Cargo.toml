@@ -8,6 +8,7 @@ name = "bench-larust"
 
 [features]
 servers = ["larust-support/mysql", "larust-support/postgres"]
+native-server-reads = ["servers"]
 read-probe = []
 read-throughput = ["read-probe"]
 head-to-head = ["read-throughput", "dep:larust-orm"]

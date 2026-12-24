@@ -2,8 +2,11 @@
 
 **The original read throughput is withdrawn.** The demo route can return
 HTTP 429 after 60 requests. The original data lacks the status counts needed
-to determine how many responses contained posts. Use the [matched API
-benchmark](matched/README.md) for the current results and runner.
+to determine how many responses contained posts. See the [current
+benchmark results](../README.md) for the latest comparison and runner.
+The current suites include a [SQLite list-size sweep](../README.md#sqlite-list-size-on-windows),
+[PostgreSQL and MariaDB lists](matched/README.md#postgresql-and-mariadb),
+and [MariaDB single-row writes](../README.md#mariadb-single-row-group-commit).
 
 ## What was found
 
